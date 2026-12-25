@@ -1,0 +1,111 @@
+// Route comparison engine (runs only on the server)
+const D = require('./sample-data');
+const R = D.rates;
+
+const SIZES = {
+  fcl20: 'FCL 20 ft container', fcl40: 'FCL 40 ft container', fcl40hc: 'FCL 40 ft high cube',
+  lcl: 'LCL (part container)', oog: 'Out of gauge / project cargo'
+};
+
+function validate(b) {
+  const errors = [];
+  const inp = {
+    origin: String(b.origin || ''), dest: String(b.dest || ''), size: String(b.size || ''),
+    cargo: b.cargo === 'hazardous' ? 'hazardous' : 'general',
+    temp: b.temp === 'reefer' ? 'reefer' : 'dry',
+    value: parseFloat(String(b.value || '').replace(/,/g, '')),
+    qty: parseInt(b.qty, 10) || 1, cbm: parseFloat(b.cbm) || 0,
+    description: String(b.description || '').trim().slice(0, 120)
+  };
+  if (!D.origins[inp.origin]) errors.push('Please choose an origin port.');
+  if (!D.destinations[inp.dest]) errors.push('Please choose a destination.');
+  if (!SIZES[inp.size]) errors.push('Please choose a shipment size.');
+  if (!(inp.value >= 1000 && inp.value <= 50000000)) errors.push('Cargo value must be between USD 1,000 and 50,000,000.');
+  if (inp.size === 'lcl') {
+    if (!(inp.cbm >= 1 && inp.cbm <= 60)) errors.push('For LCL, enter the volume in CBM (1 to 60).');
+    inp.qty = 1;
+  } else if (!(inp.qty >= 1 && inp.qty <= 20)) errors.push('Number of containers must be between 1 and 20.');
+  if (inp.temp === 'reefer' && (inp.size === 'lcl' || inp.size === 'oog')) errors.push('Reefer is available for full containers only (not LCL or out of gauge).');
+  return { errors, input: inp };
+}
+
+function multipliers(inp) {
+  const m = { ocean: 1, port: 1, inland: 1, border: 1 };
+  if (inp.temp === 'reefer') { m.ocean *= 1.6; m.port *= 1.3; m.inland *= 1.5; }
+  if (inp.cargo === 'hazardous') { m.ocean *= 1.3; m.port *= 1.25; m.inland *= 1.35; m.border *= 1.5; }
+  if (inp.size === 'oog') { m.ocean *= 1.8; m.port *= 1.8; m.inland *= 2.2; m.border *= 2; }
+  return m;
+}
+
+function compute(inp) {
+  const isLcl = inp.size === 'lcl', k = inp.size === 'fcl20' || isLcl ? 'c20' : 'c40';
+  const hc = inp.size === 'fcl40hc' ? 1.05 : 1;
+  const share = isLcl ? Math.max(inp.cbm, 2) / 28 : 1;        // share of a 20 ft container used
+  const lclF = isLcl ? share * 1.35 : 1;                       // LCL premium
+  const qty = isLcl ? 1 : inp.qty, m = multipliers(inp), haz = inp.cargo === 'hazardous';
+  const legs = D.inland[inp.dest] || {};
+  const routes = [];
+
+  Object.keys(legs).forEach(pid => {
+    const p = D.ports[pid], leg = legs[pid];
+    const corr = p.exposure.map(e => ({ name: D.corridors[e.c].name, level: D.corridors[e.c].level, days: e.days }));
+    const seaLevel = Math.max.apply(null, corr.map(c => c.level));
+    const level = Math.max(seaLevel, leg.roadRisk || 1);
+    const top = corr.filter(c => c.level === seaLevel);
+
+    const oceanBase = p.ocean[k] * hc * lclF * m.ocean * qty;
+    const surcharge = oceanBase * R.surchargePct[seaLevel];
+    const originC = R.origin[k] * lclF * m.port * qty;
+    const destPort = p.port[k] * hc * lclF * m.port * qty;
+    const clearance = (R.clearance + 40 * (qty - 1)) * (isLcl ? 0.6 : 1) * (haz ? 1.5 : 1);
+    const inlandRaw = leg.km * R.roadPerKm[k] * m.inland * (isLcl ? Math.min(1, share) * 1.4 : 1);
+    const inland = Math.max(R.minInland, inlandRaw) * qty;
+    const border = leg.crossings * R.borderPerCrossing * m.border * (isLcl ? Math.max(0.3, Math.min(1, share)) : 1) * qty;
+
+    const subtotal = oceanBase + surcharge + originC + destPort + clearance + inland + border;
+    const insRate = R.insuranceBase + R.warRiskPct[level] + (haz ? 0.0005 : 0) + (inp.temp === 'reefer' ? 0.0005 : 0);
+    const insurance = inp.value * insRate;
+    const contingency = subtotal * (R.contingencyBase + R.contingencyPerLevel * (level - 1));
+
+    const days = {
+      origin: R.origin.days + (isLcl ? 5 : 0),
+      sea: p.seaDays,
+      port: p.portDays + (isLcl ? 3 : 0) + (haz ? 1 : 0),
+      inland: leg.days
+    };
+    const totalDays = days.origin + days.sea + days.port + days.inland;
+    const r = Math.round;
+    routes.push({
+      id: pid, baseline: !!p.baseline, name: p.baseline ? 'Baseline: ' + p.name + ' via Hormuz' : p.name + ' + road',
+      via: leg.via, km: leg.km, crossings: leg.crossings,
+      level, levelName: D.levels[level], corridors: corr, topCorridor: top.map(c => c.name).join(', '),
+      exposureAtTop: top.reduce((a, c) => a + c.days, 0),
+      cost: {
+        ocean: r(oceanBase + surcharge), oceanBase: r(oceanBase), surcharge: r(surcharge),
+        port: r(originC + destPort + clearance), inland: r(inland), border: r(border),
+        insurance: r(insurance + contingency), insuranceOnly: r(insurance), contingency: r(contingency)
+      },
+      days, totalDays
+    });
+    const c = routes[routes.length - 1].cost;
+    routes[routes.length - 1].total = c.ocean + c.port + c.inland + c.border + c.insurance;
+  });
+
+  // most risk-intense first; ties: longer exposure first, then cheaper first
+  routes.sort((a, b) => b.level - a.level || b.exposureAtTop - a.exposureAtTop || a.total - b.total);
+  const pick = (fn) => routes.reduce((best, r) => (best === null || fn(r, best) ? r : best), null);
+  const cheapest = pick((r, b) => r.total < b.total).id;
+  const fastest = pick((r, b) => r.totalDays < b.totalDays).id;
+  const safest = pick((r, b) => r.level < b.level || (r.level === b.level && r.total < b.total)).id;
+  routes.forEach(r => { r.tags = []; if (r.id === safest) r.tags.push('Lowest risk'); if (r.id === cheapest) r.tags.push('Lowest cost'); if (r.id === fastest) r.tags.push('Fastest'); });
+
+  const warnings = [];
+  if (inp.size === 'oog') warnings.push('Out-of-gauge cargo needs a specialist quote. Figures use indicative multipliers only.');
+  if (haz) warnings.push('Hazardous cargo: carrier, port and road-transit acceptance must be confirmed route by route.');
+  if (isLcl) warnings.push('LCL to inland destinations depends on consolidator availability; timings include consolidation and deconsolidation.');
+  if (inp.temp === 'reefer') warnings.push('Reefer: confirm plug capacity at the port and reefer trucking availability.');
+  warnings.push('Excludes import duties and taxes, demurrage and detention, and haulage to the origin port.');
+  return { routes, warnings, cheapest, fastest, safest };
+}
+
+module.exports = { validate, compute, SIZES };

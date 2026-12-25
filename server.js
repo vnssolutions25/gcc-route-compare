@@ -6,12 +6,16 @@ const PgStore = require('connect-pg-simple')(session);
 const { Pool } = require('pg');
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
+const engine = require('./engine');
+const DATA = require('./sample-data');
 
 // ---------- settings (change these on Render, not in code) ----------
 const TRIAL_DAYS = parseInt(process.env.TRIAL_DAYS || '3', 10);
 const AUTO_TRIAL = (process.env.AUTO_TRIAL || 'no').toLowerCase() === 'yes'; // yes = trial starts at sign-up
 const CONTACT_EMAIL = process.env.CONTACT_EMAIL || 'info@vnssolutions.example';
 const IS_PROD = process.env.NODE_ENV === 'production';
+const MAX_QUERIES_PER_DAY = parseInt(process.env.MAX_QUERIES_PER_DAY || '25', 10);
+const HISTORY_DAYS = 15;
 
 if (!process.env.DATABASE_URL) { console.error('DATABASE_URL is missing'); process.exit(1); }
 if (IS_PROD && !process.env.SESSION_SECRET) { console.error('SESSION_SECRET is missing'); process.exit(1); }
@@ -54,6 +58,13 @@ async function initDb() {
     note TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
   )`);
+  await q(`CREATE TABLE IF NOT EXISTS queries (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    params JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )`);
+  await q(`CREATE INDEX IF NOT EXISTS queries_user_idx ON queries (user_id, created_at)`);
   // first admin account, created once from settings
   const ae = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
   const ap = process.env.ADMIN_PASSWORD || '';
@@ -110,6 +121,13 @@ table{width:100%;border-collapse:collapse;font-size:14px}th{background:#0B2545;c
 .tag{display:inline-block;padding:2px 8px;border-radius:10px;font-size:12px;background:#e3eaf0}
 .tag.active,.tag.trial,.tag.subscription{background:#e1f3ee;color:#16604f}.tag.pending{background:#fff3d9;color:#8a5b00}.tag.expired,.tag.suspended{background:#fde8e4;color:#8a2a18}
 .filters a{margin-right:10px;color:#0B6E99}small{color:#6C7A89}
+.scroll{overflow-x:auto}.rt{min-width:980px}.rt td{font-size:14px}.rt td small{display:block;margin-top:2px}
+.risk{display:inline-block;padding:3px 9px;border-radius:10px;font-weight:600;font-size:13px;color:#fff}
+.r1{background:#2A9D8F}.r2{background:#8AB17D;color:#1B2A3A}.r3{background:#E8A33D;color:#1B2A3A}.r4{background:#D9622B}.r5{background:#8B1E1E}
+.badge{display:inline-block;margin:3px 4px 0 0;padding:1px 8px;border-radius:10px;font-size:12px;background:#0B6E99;color:#fff}
+.pick{border-left:4px solid #0B6E99}.row3{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-bottom:18px}
+.base td{background:#fbf4ee}.warn{background:#fff8e6;border-left:4px solid #E8A33D;padding:10px 14px;margin:6px 0;border-radius:4px;font-size:14px}
+.form2{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:0 18px}
 `;
 function csrfToken(req) { if (!req.session.csrf) req.session.csrf = crypto.randomBytes(16).toString('hex'); return req.session.csrf; }
 const csrfField = req => `<input type="hidden" name="_csrf" value="${csrfToken(req)}">`;
@@ -265,15 +283,102 @@ app.get('/app', requireLogin, (req, res) => {
     suspended: 'Your account is suspended. Please contact ' + CONTACT_EMAIL + '.'
   };
   const body = st.ok
-    ? `<p>Full access is active.</p><a class="btn" href="/app/shipment">Compare routes</a>`
+    ? `<p>Full access is active.</p><a class="btn" href="/app/shipment">Compare routes</a> <a class="btn alt" href="/app/queries">My past queries (${HISTORY_DAYS} days)</a>`
     : `<p>${esc(msgs[st.key] || '')}</p>`;
   res.send(page(req, 'Dashboard', `<div class="card"><h1>Welcome, ${esc(u.name)}</h1>
 <p>Status: <span class="tag ${esc(st.key)}">${esc(st.label)}</span>${u.access_end && st.ok && u.role !== 'admin' ? ' &nbsp; <small>Access until ' + esc(fmt(u.access_end)) + '</small>' : ''}</p>${body}</div>`));
 });
 
-// Placeholder: the shipment form and route comparison will be built behind this same gate
-app.get('/app/shipment', requireAccess, (req, res) =>
-  res.send(page(req, 'Compare routes', `<div class="card"><h1>Shipment profile</h1><p>The shipment form and route comparison are built in the next step. This page is already protected: only users with active access can open it.</p></div>`)));
+// ---------- shipment form and route comparison ----------
+const usd = n => '$' + Math.round(n).toLocaleString('en-US');
+const dayTxt = n => (Math.round(n * 2) / 2) + (n === 1 ? ' day' : ' days');
+const opt = (obj, sel, labelFn) => Object.keys(obj).map(k => `<option value="${esc(k)}"${k === sel ? ' selected' : ''}>${esc(labelFn ? labelFn(obj[k], k) : obj[k].name)}</option>`).join('');
+
+app.get('/static/shipment.js', (req, res) => {
+  res.type('application/javascript').send(`(function(){var s=document.getElementById('size');if(!s)return;
+var c=document.getElementById('cbmRow'),n=document.getElementById('qtyRow');
+function u(){var l=s.value==='lcl';c.style.display=l?'block':'none';n.style.display=l?'none':'block';}
+s.addEventListener('change',u);u();})();`);
+});
+
+function shipmentForm(req, v, errors) {
+  v = v || { origin: 'jnpt', dest: 'riyadh', size: 'fcl40', qty: 1, cbm: '', cargo: 'general', temp: 'dry', value: '', description: '' };
+  const sizes = engine.SIZES;
+  return page(req, 'Compare routes', `<h1>Shipment profile</h1>
+${(errors || []).map(e => `<div class="msg err">${esc(e)}</div>`).join('')}
+<div class="card"><form method="post" action="/app/shipment">${csrfField(req)}<div class="form2">
+<div><label>Origin port</label><select name="origin">${opt(DATA.origins, v.origin)}</select><small>More origin ports will be added.</small></div>
+<div><label>Destination</label><select name="dest">${opt(DATA.destinations, v.dest)}</select></div>
+<div><label>Shipment size</label><select name="size" id="size">${opt(sizes, v.size, x => x)}</select></div>
+<div id="qtyRow"><label>Number of containers</label><input name="qty" type="number" min="1" max="20" value="${esc(v.qty || 1)}"></div>
+<div id="cbmRow" style="display:none"><label>Volume for LCL (CBM)</label><input name="cbm" type="number" min="1" max="60" step="0.5" value="${esc(v.cbm)}"></div>
+<div><label>Cargo type</label><select name="cargo"><option value="general"${v.cargo === 'general' ? ' selected' : ''}>General cargo</option><option value="hazardous"${v.cargo === 'hazardous' ? ' selected' : ''}>Hazardous (dangerous goods)</option></select></div>
+<div><label>Dry or reefer</label><select name="temp"><option value="dry"${v.temp === 'dry' ? ' selected' : ''}>Dry</option><option value="reefer"${v.temp === 'reefer' ? ' selected' : ''}>Reefer (temperature controlled)</option></select></div>
+<div><label>Estimated cargo value (USD)</label><input name="value" type="number" min="1000" max="50000000" step="any" required value="${esc(v.value)}"></div>
+<div><label>Cargo description (optional)</label><input name="description" maxlength="120" value="${esc(v.description)}"></div>
+</div><button class="btn">Compare routes</button></form></div>
+<p><small>Results use ${esc(DATA.label.toLowerCase())}. Daily limit: ${MAX_QUERIES_PER_DAY} comparisons per user.</small></p>
+<script src="/static/shipment.js"></script>`);
+}
+
+app.get('/app/shipment', requireAccess, (req, res) => res.send(shipmentForm(req)));
+
+app.post('/app/shipment', requireAccess, async (req, res) => {
+  const v = engine.validate(req.body);
+  if (v.errors.length) return res.send(shipmentForm(req, Object.assign({}, v.input, { value: req.body.value, cbm: req.body.cbm }), v.errors));
+  if (req.user.role !== 'admin') {
+    const n = (await q(`SELECT count(*)::int AS n FROM queries WHERE user_id=$1 AND created_at > now() - interval '24 hours'`, [req.user.id])).rows[0].n;
+    if (n >= MAX_QUERIES_PER_DAY) return res.send(shipmentForm(req, Object.assign({}, v.input, { value: req.body.value, cbm: req.body.cbm }), ['Daily comparison limit reached. Please try again tomorrow or contact us at ' + CONTACT_EMAIL + '.']));
+  }
+  const r = await q('INSERT INTO queries (user_id, params) VALUES ($1,$2) RETURNING id', [req.user.id, v.input]);
+  res.redirect('/app/queries/' + r.rows[0].id);
+});
+
+app.get('/app/queries', requireAccess, async (req, res) => {
+  await q(`DELETE FROM queries WHERE created_at < now() - interval '${HISTORY_DAYS} days'`);
+  const rows = (await q('SELECT * FROM queries WHERE user_id=$1 ORDER BY id DESC LIMIT 100', [req.user.id])).rows;
+  const trs = rows.map(r => { const p = r.params; return `<tr><td>${esc(fmtDay(r.created_at))}</td>
+<td>${esc(DATA.origins[p.origin] ? DATA.origins[p.origin].name : p.origin)} to ${esc(DATA.destinations[p.dest] ? DATA.destinations[p.dest].name : p.dest)}</td>
+<td>${esc(engine.SIZES[p.size] || p.size)}${p.size === 'lcl' ? ' (' + esc(p.cbm) + ' CBM)' : p.qty > 1 ? ' x ' + esc(p.qty) : ''}</td><td>${esc(usd(p.value))}</td>
+<td>${esc(fmtDay(addDays(new Date(r.created_at), HISTORY_DAYS)))}</td><td><a href="/app/queries/${r.id}">Open (refreshed)</a></td></tr>`; }).join('');
+  res.send(page(req, 'My queries', `<h1>My past queries</h1><div class="card"><p><small>Queries are kept for ${HISTORY_DAYS} days. Opening one shows the latest data at no extra cost.</small></p>
+<table><tr><th>Date</th><th>Lane</th><th>Shipment</th><th>Cargo value</th><th>Available until</th><th></th></tr>${trs || '<tr><td colspan="6">No queries yet. <a href="/app/shipment">Compare routes</a></td></tr>'}</table></div>`));
+});
+
+function resultsPage(req, row) {
+  const p = row.params, out = engine.compute(p);
+  const find = id => out.routes.find(r => r.id === id);
+  const sum = (title, r, val) => `<div class="card pick"><small>${title}</small><br><b>${esc(r.name)}</b><br>${val}</div>`;
+  const trs = out.routes.map(r => `<tr${r.baseline ? ' class="base"' : ''}>
+<td><b>${esc(r.name)}</b><small>${esc(r.via)}${r.km > 100 ? ' &middot; ~' + r.km.toLocaleString('en-US') + ' km road' : ''}</small>${r.tags.map(t => `<span class="badge">${esc(t)}</span>`).join('')}</td>
+<td><span class="risk r${r.level}">${esc(r.levelName)}</span><small>${esc(r.topCorridor)}, ~${r.exposureAtTop} days exposed</small></td>
+<td>${usd(r.cost.ocean)}<small>base ${usd(r.cost.oceanBase)} + surcharges ${usd(r.cost.surcharge)}</small></td>
+<td>${usd(r.cost.port)}<small>origin, destination port, clearance</small></td>
+<td>${usd(r.cost.inland)}</td>
+<td>${usd(r.cost.border)}<small>${r.crossings} border crossing${r.crossings === 1 ? '' : 's'}</small></td>
+<td>${usd(r.cost.insurance)}<small>insurance ${usd(r.cost.insuranceOnly)} + contingency ${usd(r.cost.contingency)}</small></td>
+<td><b>${usd(r.total)}</b></td>
+<td><b>${dayTxt(r.totalDays)}</b><small>origin ${r.days.origin} &middot; sea ${r.days.sea} &middot; port ${r.days.port} &middot; road ${r.days.inland}</small></td></tr>`).join('');
+  const profile = `${esc(DATA.origins[p.origin].name)} to ${esc(DATA.destinations[p.dest].name)} &middot; ${esc(engine.SIZES[p.size])}${p.size === 'lcl' ? ' (' + esc(p.cbm) + ' CBM)' : p.qty > 1 ? ' x ' + esc(p.qty) : ''} &middot; ${p.cargo === 'hazardous' ? 'Hazardous' : 'General'}, ${p.temp === 'reefer' ? 'reefer' : 'dry'} &middot; cargo value ${esc(usd(p.value))}${p.description ? ' &middot; ' + esc(p.description) : ''}`;
+  return page(req, 'Route comparison', `<h1>Route comparison</h1>
+<div class="card"><p>${profile}</p><p><small>Calculated ${esc(fmt(new Date()))}. ${esc(DATA.label)} (data as of ${esc(DATA.asOf)}). Costs and lead times are indicative.</small></p>
+<a class="btn alt" href="/app/shipment">New comparison</a> <a class="btn alt" href="/app/queries">My past queries</a></div>
+<div class="row3">${sum('Lowest risk', find(out.safest), usd(find(out.safest).total) + ' &middot; ' + dayTxt(find(out.safest).totalDays))}
+${sum('Lowest cost', find(out.cheapest), usd(find(out.cheapest).total) + ' &middot; risk: ' + esc(find(out.cheapest).levelName))}
+${sum('Fastest', find(out.fastest), dayTxt(find(out.fastest).totalDays) + ' &middot; ' + usd(find(out.fastest).total))}</div>
+<div class="card"><h2>All routes, from most to least risk-intense</h2><div class="scroll"><table class="rt">
+<tr><th>Route</th><th>Risk</th><th>Ocean freight and surcharges</th><th>Port and clearance</th><th>Inland haul</th><th>Border and permits</th><th>Insurance and contingency</th><th>Total (USD)</th><th>Lead time</th></tr>${trs}</table></div></div>
+<div class="card"><h2>Notes</h2>${out.warnings.map(w => `<div class="warn">${esc(w)}</div>`).join('')}
+<p><small>Risk levels follow the JMIC scale (Low, Moderate, Substantial, Severe, Critical) and are sample values in this pilot. The baseline route passes through the Strait of Hormuz and is shown for comparison.</small></p></div>`);
+}
+
+app.get('/app/queries/:id', requireAccess, async (req, res) => {
+  const r = await q('SELECT * FROM queries WHERE id=$1', [parseInt(req.params.id, 10) || 0]);
+  const row = r.rows[0];
+  if (!row || (row.user_id !== req.user.id && req.user.role !== 'admin')) return res.status(404).send('Not found');
+  if (req.user.role !== 'admin' && new Date(row.created_at) < addDays(new Date(), -HISTORY_DAYS)) return res.status(404).send('This query is older than ' + HISTORY_DAYS + ' days and is no longer available.');
+  res.send(resultsPage(req, row));
+});
 
 // ---------- admin ----------
 async function grantTrial(userId, days, note) {
@@ -331,6 +436,8 @@ app.get('/admin/users/:id', requireAdmin, async (req, res) => {
   const grows = grants.map(g => `<tr><td>${esc(g.grant_type)}</td><td>${esc(fmtDay(g.starts_at))} to ${esc(fmtDay(g.ends_at))}</td>
 <td>${esc(g.invoice_no || '-')}</td><td>${g.amount != null ? esc(g.currency + ' ' + g.amount) : '-'}</td><td>${esc(fmtDay(g.payment_received_on))}</td><td>${esc(g.note || '')}</td></tr>`).join('');
   const base = `/admin/users/${u.id}`;
+  const qs = (await q(`SELECT id, params, created_at FROM queries WHERE user_id=$1 ORDER BY id DESC LIMIT 10`, [u.id])).rows;
+  const qrows = qs.map(x => `<tr><td>${esc(fmtDay(x.created_at))}</td><td>${esc(x.params.dest)} &middot; ${esc(x.params.size)} &middot; ${esc(usd(x.params.value))}</td><td><a href="/app/queries/${x.id}">Open</a></td></tr>`).join('');
   res.send(page(req, u.name, `<p><a href="/admin">&larr; All users</a></p>
 <div class="card"><h1>${esc(u.name)}</h1>
 <p>${esc(u.job_title)}, ${esc(u.company)}${u.country ? ' (' + esc(u.country) + ')' : ''}<br>${esc(u.email)}<br>
@@ -355,6 +462,7 @@ app.get('/admin/users/:id', requireAdmin, async (req, res) => {
 <button class="btn ${u.status === 'suspended' ? '' : 'warn'}">${u.status === 'suspended' ? 'Reactivate account' : 'Suspend account'}</button></form></div>
 <div class="card"><h2>Internal notes</h2><form method="post" action="${base}/notes">${csrfField(req)}
 <textarea name="notes" rows="3" maxlength="2000">${esc(u.notes)}</textarea><button class="btn alt">Save notes</button></form></div></div>
+<div class="card"><h2>Recent comparisons (last ${HISTORY_DAYS} days)</h2><table><tr><th>Date</th><th>Lane and shipment</th><th></th></tr>${qrows || '<tr><td colspan="3">None yet.</td></tr>'}</table></div>
 <div class="card"><h2>Access history</h2><table><tr><th>Type</th><th>Period</th><th>Invoice</th><th>Amount</th><th>Payment received</th><th>Note</th></tr>${grows || '<tr><td colspan="6">No access granted yet.</td></tr>'}</table></div>`));
 });
 
@@ -404,5 +512,6 @@ app.post('/admin/users/:id/notes', requireAdmin, async (req, res) => {
 // ---------- errors and start ----------
 app.use((err, req, res, next) => { console.error(err); res.status(500).send('Something went wrong. Please try again.'); });
 const port = process.env.PORT || 3000;
+setInterval(() => q(`DELETE FROM queries WHERE created_at < now() - interval '${HISTORY_DAYS} days'`).catch(() => {}), 6 * 3600 * 1000);
 initDb().then(() => app.listen(port, () => console.log('Listening on ' + port)))
   .catch(e => { console.error('Startup failed:', e.message); process.exit(1); });
