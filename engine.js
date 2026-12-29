@@ -82,7 +82,7 @@ function compute(inp) {
       exposureAtTop: top.reduce((a, c) => a + c.days, 0),
       cost: {
         ocean: r(oceanBase + surcharge), oceanBase: r(oceanBase), surcharge: r(surcharge),
-        port: r(originC + destPort + clearance), inland: r(inland), border: r(border),
+        port: r(originC + destPort + clearance), portOrigin: r(originC), portDest: r(destPort), clearance: r(clearance), inland: r(inland), border: r(border),
         insurance: r(insurance + contingency), insuranceOnly: r(insurance), contingency: r(contingency)
       },
       days, totalDays

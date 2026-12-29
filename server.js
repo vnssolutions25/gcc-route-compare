@@ -8,6 +8,8 @@ const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const engine = require('./engine');
 const DATA = require('./sample-data');
+const landing = require('./landing');
+const pdf = require('./pdf');
 
 // ---------- settings (change these on Render, not in code) ----------
 const TRIAL_DAYS = parseInt(process.env.TRIAL_DAYS || '3', 10);
@@ -65,6 +67,11 @@ async function initDb() {
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
   )`);
   await q(`CREATE INDEX IF NOT EXISTS queries_user_idx ON queries (user_id, created_at)`);
+  await q(`CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
+  await q(`CREATE TABLE IF NOT EXISTS testimonials (
+    id SERIAL PRIMARY KEY, name TEXT NOT NULL, title TEXT, company TEXT, quote TEXT NOT NULL,
+    visible BOOLEAN NOT NULL DEFAULT false, created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )`);
   // first admin account, created once from settings
   const ae = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
   const ap = process.env.ADMIN_PASSWORD || '';
@@ -121,30 +128,56 @@ table{width:100%;border-collapse:collapse;font-size:14px}th{background:#0B2545;c
 .tag{display:inline-block;padding:2px 8px;border-radius:10px;font-size:12px;background:#e3eaf0}
 .tag.active,.tag.trial,.tag.subscription{background:#e1f3ee;color:#16604f}.tag.pending{background:#fff3d9;color:#8a5b00}.tag.expired,.tag.suspended{background:#fde8e4;color:#8a2a18}
 .filters a{margin-right:10px;color:#0B6E99}small{color:#6C7A89}
-.scroll{overflow-x:auto}.rt{min-width:980px}.rt td{font-size:14px}.rt td small{display:block;margin-top:2px}
+.scroll{overflow-x:auto}.rt{min-width:640px}.rt td{font-size:14px}.rt td small{display:block;margin-top:2px}
 .risk{display:inline-block;padding:3px 9px;border-radius:10px;font-weight:600;font-size:13px;color:#fff}
 .r1{background:#2A9D8F}.r2{background:#8AB17D;color:#1B2A3A}.r3{background:#E8A33D;color:#1B2A3A}.r4{background:#D9622B}.r5{background:#8B1E1E}
 .badge{display:inline-block;margin:3px 4px 0 0;padding:1px 8px;border-radius:10px;font-size:12px;background:#0B6E99;color:#fff}
 .pick{border-left:4px solid #0B6E99}.row3{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-bottom:18px}
 .base td{background:#fbf4ee}.warn{background:#fff8e6;border-left:4px solid #E8A33D;padding:10px 14px;margin:6px 0;border-radius:4px;font-size:14px}
+.sm{padding:6px 12px;margin:0}tr[hidden]{display:none}.drow>td{background:#f6f9fc;padding:16px}
+.dgrid{display:grid;grid-template-columns:1.6fr 1.1fr 1.1fr;gap:18px}.dt{width:100%;border-collapse:collapse}.dt th{background:#0B2545;color:#fff;padding:6px 8px;font-size:13px;text-align:left}
+.dt td{padding:5px 8px;border-bottom:1px solid #e3eaf0;font-size:13px}.dt td.n{text-align:right}.dt .g td{background:#e3eef5;font-weight:600}.dt .s td:first-child{padding-left:22px;color:#44566a}.dt .t td{background:#c9ddec;font-weight:700}
+@media(max-width:900px){.dgrid{grid-template-columns:1fr}}
 .form2{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:0 18px}
 `;
 function csrfToken(req) { if (!req.session.csrf) req.session.csrf = crypto.randomBytes(16).toString('hex'); return req.session.csrf; }
 const csrfField = req => `<input type="hidden" name="_csrf" value="${csrfToken(req)}">`;
-function page(req, title, body) {
+function page(req, title, body, opts) {
+  opts = opts || {};
   const u = req.user;
   const nav = u
-    ? `<a href="/app">Dashboard</a>${u.role === 'admin' ? '<a href="/admin">Admin</a>' : ''}
+    ? `<a href="/app">Dashboard</a>${u.role === 'admin' ? '<a href="/admin">Admin</a><a href="/admin/site">Site content</a>' : ''}
        <form method="post" action="/logout" style="display:inline">${csrfField(req)}<button>Sign out</button></form>`
     : `<a href="/login">Sign in</a><a href="/signup">Create account</a>`;
-  const flash = req.session.flash ? `<div class="msg ${req.session.flash.type}">${esc(req.session.flash.text)}</div>` : '';
+  const fl = req.session.flash ? `<div class="msg ${req.session.flash.type}">${esc(req.session.flash.text)}</div>` : '';
   delete req.session.flash;
+  const content = opts.wide ? (fl ? `<main>${fl}</main>` : '') + body : `<main>${fl}${body}</main>`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${esc(title)} | GCC Route Compare</title><style>${CSS}</style></head><body>
-<header><div class="brand">VnS Solutions <span>|</span> GCC Route Compare</div><nav>${nav}</nav></header>
-<main>${flash}${body}</main></body></html>`;
+<title>${esc(title)} | GCC Route Compare</title><style>${CSS}${opts.css || ''}</style></head><body>
+<header><a class="brand" href="/" style="margin-left:0">VnS Solutions <span>|</span> GCC Route Compare</a><nav>${nav}</nav></header>
+${content}</body></html>`;
 }
 const flash = (req, type, text) => { req.session.flash = { type, text }; };
+
+// ---------- editable site content ----------
+const SITE_DEFAULTS = {
+  cred_title: 'Built by supply chain and procurement practitioners, for people who need to decide quickly.',
+  cred_lines: ['20+ years in strategic procurement and supply chain risk', 'Client experience across India, GCC, North America and Europe', 'Deep domain knowledge in oil and gas, lubricants and sustainability'].join('\n'),
+  thr_users: '25', thr_customers: '5', thr_comparisons: '100', thr_orgs: '10', queries_total: '0'
+};
+async function getSettings() {
+  const r = await q('SELECT key, value FROM settings'); const s = Object.assign({}, SITE_DEFAULTS);
+  r.rows.forEach(x => { s[x.key] = x.value; }); return s;
+}
+const setSetting = (k, v) => q('INSERT INTO settings (key,value) VALUES ($1,$2) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value', [k, String(v)]);
+async function counterValues(S) {
+  const users = (await q(`SELECT count(*)::int AS n FROM users WHERE role='user'`)).rows[0].n;
+  const orgs = (await q(`SELECT count(DISTINCT lower(company))::int AS n FROM users WHERE role='user'`)).rows[0].n;
+  const cust = (await q(`SELECT count(DISTINCT user_id)::int AS n FROM access_grants WHERE grant_type='subscription'`)).rows[0].n;
+  const comps = parseInt(S.queries_total, 10) || 0;
+  return [['Registered users', users, 'thr_users'], ['Subscribed customers', cust, 'thr_customers'], ['Route comparisons run', comps, 'thr_comparisons'], ['Organisations', orgs, 'thr_orgs']]
+    .map(c => ({ label: c[0], value: c[1], key: c[2], thr: parseInt(S[c[2]], 10) }));
+}
 
 // ---------- app setup ----------
 const app = express();
@@ -193,12 +226,15 @@ app.get('/health', async (req, res) => {
   catch (e) { res.status(500).send('Database error: ' + e.message); }
 });
 
-app.get('/', (req, res) => res.send(page(req, 'Home', `
-<div class="card"><h1>Compare import routes to the GCC that bypass the Strait of Hormuz</h1>
-<p>Costs, transit times and security risk for each alternative route, in one ranked view.</p>
-<p><small>Landing page with visuals and credentials comes in the next step.</small></p>
-${req.user ? '<a class="btn" href="/app">Go to dashboard</a>' : '<a class="btn" href="/signup">Request access</a> <a class="btn alt" href="/login">Sign in</a>'}
-</div>`)));
+app.get('/', async (req, res, next) => {
+  try {
+    const S = await getSettings();
+    const counters = (await counterValues(S)).filter(c => c.value > 0 && c.value >= (isNaN(c.thr) ? 1e9 : c.thr));
+    const testimonials = (await q('SELECT * FROM testimonials WHERE visible=true ORDER BY id DESC LIMIT 6')).rows;
+    const creds = S.cred_lines.split('\n').map(x => x.trim()).filter(Boolean).slice(0, 6);
+    res.send(page(req, 'Home', landing.landingBody({ loggedIn: !!req.user, counters, credTitle: S.cred_title, creds, testimonials, contact: CONTACT_EMAIL, trialDays: TRIAL_DAYS }), { wide: true, css: landing.CSS }));
+  } catch (e) { next(e); }
+});
 
 app.get('/signup', (req, res) => {
   if (req.user) return res.redirect('/app');
@@ -331,6 +367,7 @@ app.post('/app/shipment', requireAccess, async (req, res) => {
     if (n >= MAX_QUERIES_PER_DAY) return res.send(shipmentForm(req, Object.assign({}, v.input, { value: req.body.value, cbm: req.body.cbm }), ['Daily comparison limit reached. Please try again tomorrow or contact us at ' + CONTACT_EMAIL + '.']));
   }
   const r = await q('INSERT INTO queries (user_id, params) VALUES ($1,$2) RETURNING id', [req.user.id, v.input]);
+  if (req.user.role !== 'admin') await q(`INSERT INTO settings (key,value) VALUES ('queries_total','1') ON CONFLICT (key) DO UPDATE SET value=(settings.value::int+1)::text`);
   res.redirect('/app/queries/' + r.rows[0].id);
 });
 
@@ -345,39 +382,78 @@ app.get('/app/queries', requireAccess, async (req, res) => {
 <table><tr><th>Date</th><th>Lane</th><th>Shipment</th><th>Cargo value</th><th>Available until</th><th></th></tr>${trs || '<tr><td colspan="6">No queries yet. <a href="/app/shipment">Compare routes</a></td></tr>'}</table></div>`));
 });
 
+function detailHtml(r) {
+  const c = r.cost, d = r.days;
+  const g = (a, v) => `<tr class="g"><td>${a}</td><td class="n">${usd(v)}</td></tr>`;
+  const s = (a, v, n) => `<tr class="s"><td>${a}${n ? ' <small>' + n + '</small>' : ''}</td><td class="n">${usd(v)}</td></tr>`;
+  const cost = `<table class="dt"><tr><th>Cost breakdown</th><th style="text-align:right">USD</th></tr>
+${g('Ocean freight and surcharges', c.ocean)}${s('Base ocean freight', c.oceanBase)}${s('Risk and congestion surcharges', c.surcharge, Math.round(c.surcharge / Math.max(1, c.oceanBase) * 100) + '% of base')}
+${g('Port and clearance fees', c.port)}${s('Origin handling and export clearance', c.portOrigin)}${s('Destination port charges', c.portDest)}${s('Customs clearance', c.clearance)}
+${g('Inland haul', c.inland)}${g('Border and permits', c.border)}
+${g('Insurance and contingency', c.insurance)}${s('Cargo and war-risk insurance', c.insuranceOnly)}${s('Contingency allowance', c.contingency)}
+<tr class="t"><td>Total</td><td class="n">${usd(r.total)}</td></tr></table>`;
+  const time = `<table class="dt"><tr><th>Lead time by stage</th><th style="text-align:right">Time</th></tr>
+<tr><td>Origin handling and export clearance</td><td class="n">${dayTxt(d.origin)}</td></tr><tr><td>Sea transit</td><td class="n">${dayTxt(d.sea)}</td></tr>
+<tr><td>Destination port and clearance</td><td class="n">${dayTxt(d.port)}</td></tr><tr><td>Inland road transit</td><td class="n">${dayTxt(d.inland)}</td></tr>
+<tr class="t"><td>Total lead time</td><td class="n">${dayTxt(r.totalDays)}</td></tr></table>`;
+  const risk = `<table class="dt"><tr><th>Route and risk</th><th style="text-align:right">Level</th></tr>
+${r.corridors.map(k => `<tr><td>${esc(k.name)} <small>${k.days} days at sea</small></td><td class="n"><span class="risk r${k.level}">${esc(DATA.levels[k.level])}</span></td></tr>`).join('')}
+<tr><td>Road via ${esc(r.via)}<br><small>${r.km > 100 ? '~' + r.km.toLocaleString('en-US') + ' km, ' : ''}${r.crossings} border crossing${r.crossings === 1 ? '' : 's'}</small></td><td class="n"></td></tr></table>`;
+  return `<div class="dgrid"><div>${cost}</div><div>${time}</div><div>${risk}</div></div>`;
+}
+
 function resultsPage(req, row) {
   const p = row.params, out = engine.compute(p);
   const find = id => out.routes.find(r => r.id === id);
   const sum = (title, r, val) => `<div class="card pick"><small>${title}</small><br><b>${esc(r.name)}</b><br>${val}</div>`;
   const trs = out.routes.map(r => `<tr${r.baseline ? ' class="base"' : ''}>
-<td><b>${esc(r.name)}</b><small>${esc(r.via)}${r.km > 100 ? ' &middot; ~' + r.km.toLocaleString('en-US') + ' km road' : ''}</small>${r.tags.map(t => `<span class="badge">${esc(t)}</span>`).join('')}</td>
-<td><span class="risk r${r.level}">${esc(r.levelName)}</span><small>${esc(r.topCorridor)}, ~${r.exposureAtTop} days exposed</small></td>
-<td>${usd(r.cost.ocean)}<small>base ${usd(r.cost.oceanBase)} + surcharges ${usd(r.cost.surcharge)}</small></td>
-<td>${usd(r.cost.port)}<small>origin, destination port, clearance</small></td>
-<td>${usd(r.cost.inland)}</td>
-<td>${usd(r.cost.border)}<small>${r.crossings} border crossing${r.crossings === 1 ? '' : 's'}</small></td>
-<td>${usd(r.cost.insurance)}<small>insurance ${usd(r.cost.insuranceOnly)} + contingency ${usd(r.cost.contingency)}</small></td>
-<td><b>${usd(r.total)}</b></td>
-<td><b>${dayTxt(r.totalDays)}</b><small>origin ${r.days.origin} &middot; sea ${r.days.sea} &middot; port ${r.days.port} &middot; road ${r.days.inland}</small></td></tr>`).join('');
+<td><b>${esc(r.name)}</b><small>${esc(r.via)}</small>${r.tags.map(t => `<span class="badge">${esc(t)}</span>`).join('')}</td>
+<td><span class="risk r${r.level}">${esc(r.levelName)}</span><small>${esc(r.topCorridor)}</small></td>
+<td><b>${usd(r.total)}</b></td><td><b>${dayTxt(r.totalDays)}</b></td>
+<td><button type="button" class="btn sm" data-target="d-${esc(r.id)}" aria-expanded="false">Get Details</button></td></tr>
+<tr class="drow" id="d-${esc(r.id)}" hidden><td colspan="5">${detailHtml(r)}</td></tr>`).join('');
   const profile = `${esc(DATA.origins[p.origin].name)} to ${esc(DATA.destinations[p.dest].name)} &middot; ${esc(engine.SIZES[p.size])}${p.size === 'lcl' ? ' (' + esc(p.cbm) + ' CBM)' : p.qty > 1 ? ' x ' + esc(p.qty) : ''} &middot; ${p.cargo === 'hazardous' ? 'Hazardous' : 'General'}, ${p.temp === 'reefer' ? 'reefer' : 'dry'} &middot; cargo value ${esc(usd(p.value))}${p.description ? ' &middot; ' + esc(p.description) : ''}`;
   return page(req, 'Route comparison', `<h1>Route comparison</h1>
 <div class="card"><p>${profile}</p><p><small>Calculated ${esc(fmt(new Date()))}. ${esc(DATA.label)} (data as of ${esc(DATA.asOf)}). Costs and lead times are indicative.</small></p>
-<a class="btn alt" href="/app/shipment">New comparison</a> <a class="btn alt" href="/app/queries">My past queries</a></div>
+<a class="btn" href="/app/queries/${row.id}/pdf">Download PDF report</a> <a class="btn alt" href="/app/shipment">New comparison</a> <a class="btn alt" href="/app/queries">My past queries</a></div>
 <div class="row3">${sum('Lowest risk', find(out.safest), usd(find(out.safest).total) + ' &middot; ' + dayTxt(find(out.safest).totalDays))}
 ${sum('Lowest cost', find(out.cheapest), usd(find(out.cheapest).total) + ' &middot; risk: ' + esc(find(out.cheapest).levelName))}
 ${sum('Fastest', find(out.fastest), dayTxt(find(out.fastest).totalDays) + ' &middot; ' + usd(find(out.fastest).total))}</div>
-<div class="card"><h2>All routes, from most to least risk-intense</h2><div class="scroll"><table class="rt">
-<tr><th>Route</th><th>Risk</th><th>Ocean freight and surcharges</th><th>Port and clearance</th><th>Inland haul</th><th>Border and permits</th><th>Insurance and contingency</th><th>Total (USD)</th><th>Lead time</th></tr>${trs}</table></div></div>
+<div class="card"><h2>Summary: routes from most to least risk-intense</h2>
+<p><button type="button" class="btn alt sm" data-all="1">Expand all details</button></p>
+<div class="scroll"><table class="rt"><tr><th>Route</th><th>Risk</th><th>Total cost (USD)</th><th>Lead time</th><th></th></tr>${trs}</table></div></div>
 <div class="card"><h2>Notes</h2>${out.warnings.map(w => `<div class="warn">${esc(w)}</div>`).join('')}
-<p><small>Risk levels follow the JMIC scale (Low, Moderate, Substantial, Severe, Critical) and are sample values in this pilot. The baseline route passes through the Strait of Hormuz and is shown for comparison.</small></p></div>`);
+<p><small>Risk levels follow the JMIC scale (Low, Moderate, Substantial, Severe, Critical) and are sample values in this pilot. The baseline route passes through the Strait of Hormuz and is shown for comparison.</small></p></div>
+<script src="/static/results.js"></script>`);
+}
+
+app.get('/static/results.js', (req, res) => {
+  res.type('application/javascript').send(`document.addEventListener('click',function(e){
+var all=e.target.closest('button[data-all]');
+if(all){var open=all.getAttribute('data-open')!=='1';document.querySelectorAll('tr.drow').forEach(function(r){r.hidden=!open;});
+document.querySelectorAll('button[data-target]').forEach(function(b){b.textContent=open?'Hide Details':'Get Details';b.setAttribute('aria-expanded',open?'true':'false');});
+all.setAttribute('data-open',open?'1':'0');all.textContent=open?'Collapse all details':'Expand all details';return;}
+var b=e.target.closest('button[data-target]');if(!b)return;var r=document.getElementById(b.getAttribute('data-target'));if(!r)return;
+var o=r.hidden;r.hidden=!o;b.textContent=o?'Hide Details':'Get Details';b.setAttribute('aria-expanded',o?'true':'false');});`);
+});
+
+async function loadQueryFor(req, res) {
+  const r = await q('SELECT * FROM queries WHERE id=$1', [parseInt(req.params.id, 10) || 0]);
+  const row = r.rows[0];
+  if (!row || (row.user_id !== req.user.id && req.user.role !== 'admin')) { res.status(404).send('Not found'); return null; }
+  if (req.user.role !== 'admin' && new Date(row.created_at) < addDays(new Date(), -HISTORY_DAYS)) { res.status(404).send('This query is older than ' + HISTORY_DAYS + ' days and is no longer available.'); return null; }
+  return row;
 }
 
 app.get('/app/queries/:id', requireAccess, async (req, res) => {
-  const r = await q('SELECT * FROM queries WHERE id=$1', [parseInt(req.params.id, 10) || 0]);
-  const row = r.rows[0];
-  if (!row || (row.user_id !== req.user.id && req.user.role !== 'admin')) return res.status(404).send('Not found');
-  if (req.user.role !== 'admin' && new Date(row.created_at) < addDays(new Date(), -HISTORY_DAYS)) return res.status(404).send('This query is older than ' + HISTORY_DAYS + ' days and is no longer available.');
+  const row = await loadQueryFor(req, res); if (!row) return;
   res.send(resultsPage(req, row));
+});
+
+app.get('/app/queries/:id/pdf', requireAccess, async (req, res) => {
+  const row = await loadQueryFor(req, res); if (!row) return;
+  const owner = (await q('SELECT name, job_title, company, email FROM users WHERE id=$1', [row.user_id])).rows[0];
+  pdf.build(res, { row, user: owner, out: engine.compute(row.params), DATA, SIZES: engine.SIZES, filename: 'GCC-route-comparison-' + row.id + '.pdf' });
 });
 
 // ---------- admin ----------
@@ -507,6 +583,54 @@ app.post('/admin/users/:id/reactivate', requireAdmin, async (req, res) => {
 app.post('/admin/users/:id/notes', requireAdmin, async (req, res) => {
   const u = await loadTarget(req, res); if (!u) return;
   await q('UPDATE users SET notes=$2 WHERE id=$1', [u.id, (req.body.notes || '').slice(0, 2000)]); flash(req, 'ok', 'Notes saved.'); res.redirect('/admin/users/' + u.id);
+});
+
+// ---------- admin: site content (credentials, counters, testimonials) ----------
+app.get('/admin/site', requireAdmin, async (req, res) => {
+  const S = await getSettings(), cv = await counterValues(S);
+  const ts = (await q('SELECT * FROM testimonials ORDER BY id DESC')).rows;
+  const trs = ts.map(x => `<tr><td><b>${esc(x.name)}</b><br><small>${esc(x.title || '')} ${esc(x.company || '')}</small></td><td>${esc(x.quote)}</td>
+<td>${x.visible ? '<span class="tag active">Shown</span>' : '<span class="tag">Hidden</span>'}</td>
+<td><form method="post" action="/admin/site/testimonials/${x.id}/toggle" style="display:inline">${csrfField(req)}<button class="btn alt sm">${x.visible ? 'Hide' : 'Show on home page'}</button></form>
+<form method="post" action="/admin/site/testimonials/${x.id}/delete" style="display:inline">${csrfField(req)}<button class="btn warn sm">Delete</button></form></td></tr>`).join('');
+  res.send(page(req, 'Site content', `<h1>Home page content</h1>
+<p><a href="/" target="_blank">View home page</a></p>
+<div class="two"><div class="card"><h2>Credentials section</h2><form method="post" action="/admin/site/text">${csrfField(req)}
+<label>Intro sentence</label><input name="cred_title" maxlength="200" value="${esc(S.cred_title)}">
+<label>Credentials, one per line (up to 6)</label><textarea name="cred_lines" rows="6" maxlength="800">${esc(S.cred_lines)}</textarea>
+<button class="btn">Save</button></form></div>
+<div class="card"><h2>Counters</h2><p><small>A counter appears on the home page only when its value reaches the number you set. Use a large number to hide it.</small></p>
+<form method="post" action="/admin/site/thresholds">${csrfField(req)}
+${cv.map(c => `<label>${esc(c.label)} (now ${c.value}) - show from</label><input name="${c.key}" type="number" min="0" max="1000000" value="${esc(S[c.key])}">`).join('')}
+<button class="btn">Save</button></form></div></div>
+<div class="card"><h2>Testimonials</h2><p><small>Only publish quotes you have permission to use. New ones start hidden.</small></p>
+<table><tr><th>Person</th><th>Quote</th><th>Status</th><th></th></tr>${trs || '<tr><td colspan="4">None yet.</td></tr>'}</table>
+<h2 style="margin-top:18px">Add a testimonial</h2><form method="post" action="/admin/site/testimonials">${csrfField(req)}<div class="form2">
+<div><label>Name</label><input name="name" required maxlength="100"></div><div><label>Job title</label><input name="title" maxlength="100"></div>
+<div><label>Company</label><input name="company" maxlength="100"></div></div>
+<label>Quote</label><textarea name="quote" rows="3" required maxlength="500"></textarea><button class="btn">Add (hidden)</button></form></div>`));
+});
+app.post('/admin/site/text', requireAdmin, async (req, res) => {
+  await setSetting('cred_title', (req.body.cred_title || '').slice(0, 200));
+  await setSetting('cred_lines', (req.body.cred_lines || '').split('\n').map(x => x.trim()).filter(Boolean).slice(0, 6).map(x => x.slice(0, 160)).join('\n'));
+  flash(req, 'ok', 'Saved.'); res.redirect('/admin/site');
+});
+app.post('/admin/site/thresholds', requireAdmin, async (req, res) => {
+  for (const k of ['thr_users', 'thr_customers', 'thr_comparisons', 'thr_orgs']) {
+    const n = parseInt(req.body[k], 10); if (!isNaN(n) && n >= 0 && n <= 1000000) await setSetting(k, n);
+  }
+  flash(req, 'ok', 'Saved.'); res.redirect('/admin/site');
+});
+app.post('/admin/site/testimonials', requireAdmin, async (req, res) => {
+  const b = req.body; if (!(b.name || '').trim() || !(b.quote || '').trim()) { flash(req, 'err', 'Name and quote are required.'); return res.redirect('/admin/site'); }
+  await q('INSERT INTO testimonials (name,title,company,quote) VALUES ($1,$2,$3,$4)', [b.name.trim().slice(0, 100), (b.title || '').trim().slice(0, 100), (b.company || '').trim().slice(0, 100), b.quote.trim().slice(0, 500)]);
+  flash(req, 'ok', 'Added (hidden until you show it).'); res.redirect('/admin/site');
+});
+app.post('/admin/site/testimonials/:id/toggle', requireAdmin, async (req, res) => {
+  await q('UPDATE testimonials SET visible = NOT visible WHERE id=$1', [parseInt(req.params.id, 10) || 0]); res.redirect('/admin/site');
+});
+app.post('/admin/site/testimonials/:id/delete', requireAdmin, async (req, res) => {
+  await q('DELETE FROM testimonials WHERE id=$1', [parseInt(req.params.id, 10) || 0]); flash(req, 'ok', 'Deleted.'); res.redirect('/admin/site');
 });
 
 // ---------- errors and start ----------
