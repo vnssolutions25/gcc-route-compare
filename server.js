@@ -10,6 +10,8 @@ const engine = require('./engine');
 const DATA = require('./sample-data');
 const landing = require('./landing');
 const pdf = require('./pdf');
+const mailer = require('./mailer');
+const emails = require('./emails');
 
 // ---------- settings (change these on Render, not in code) ----------
 const TRIAL_DAYS = parseInt(process.env.TRIAL_DAYS || '3', 10);
@@ -18,6 +20,10 @@ const CONTACT_EMAIL = process.env.CONTACT_EMAIL || 'info@vnssolutions.example';
 const IS_PROD = process.env.NODE_ENV === 'production';
 const MAX_QUERIES_PER_DAY = parseInt(process.env.MAX_QUERIES_PER_DAY || '25', 10);
 const HISTORY_DAYS = 15;
+const ADMIN_ALERT = (process.env.ADMIN_ALERT_EMAIL || process.env.ADMIN_EMAIL || '').trim();
+const SEND_USER_EMAILS = (process.env.SEND_USER_EMAILS || 'no').toLowerCase() === 'yes';
+const APP_URL = (process.env.APP_URL || process.env.RENDER_EXTERNAL_URL || '').replace(/\/$/, '');
+const CRON_KEY = process.env.CRON_KEY || '';
 
 if (!process.env.DATABASE_URL) { console.error('DATABASE_URL is missing'); process.exit(1); }
 if (IS_PROD && !process.env.SESSION_SECRET) { console.error('SESSION_SECRET is missing'); process.exit(1); }
@@ -72,6 +78,11 @@ async function initDb() {
     id SERIAL PRIMARY KEY, name TEXT NOT NULL, title TEXT, company TEXT, quote TEXT NOT NULL,
     visible BOOLEAN NOT NULL DEFAULT false, created_at TIMESTAMPTZ NOT NULL DEFAULT now()
   )`);
+  await q(`CREATE TABLE IF NOT EXISTS email_log (
+    id SERIAL PRIMARY KEY, user_id INTEGER, kind TEXT NOT NULL, ref TEXT, to_email TEXT, subject TEXT,
+    status TEXT NOT NULL, error TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )`);
+  await q(`CREATE INDEX IF NOT EXISTS email_log_idx ON email_log (user_id, kind, ref)`);
   // first admin account, created once from settings
   const ae = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
   const ap = process.env.ADMIN_PASSWORD || '';
@@ -146,7 +157,7 @@ function page(req, title, body, opts) {
   opts = opts || {};
   const u = req.user;
   const nav = u
-    ? `<a href="/app">Dashboard</a>${u.role === 'admin' ? '<a href="/admin">Admin</a><a href="/admin/site">Site content</a>' : ''}
+    ? `<a href="/app">Dashboard</a>${u.role === 'admin' ? '<a href="/admin">Admin</a><a href="/admin/site">Site content</a><a href="/admin/emails">Emails</a>' : ''}
        <form method="post" action="/logout" style="display:inline">${csrfField(req)}<button>Sign out</button></form>`
     : `<a href="/login">Sign in</a><a href="/signup">Create account</a>`;
   const fl = req.session.flash ? `<div class="msg ${req.session.flash.type}">${esc(req.session.flash.text)}</div>` : '';
@@ -264,6 +275,9 @@ app.post('/signup', async (req, res) => {
       [name, email, hash, company, title, country]);
     const id = r.rows[0].id;
     if (AUTO_TRIAL) await grantTrial(id, TRIAL_DAYS, 'Automatic trial at sign-up');
+    const nu = { id, name, email, company, job_title: title, country };
+    notify('admin_new_signup', nu, { autoTrial: AUTO_TRIAL });
+    notify('user_welcome', nu, { autoTrial: AUTO_TRIAL });
     req.session.regenerate(err => {
       if (err) return res.redirect('/login');
       req.session.uid = id;
@@ -323,6 +337,60 @@ app.get('/app', requireLogin, (req, res) => {
     : `<p>${esc(msgs[st.key] || '')}</p>`;
   res.send(page(req, 'Dashboard', `<div class="card"><h1>Welcome, ${esc(u.name)}</h1>
 <p>Status: <span class="tag ${esc(st.key)}">${esc(st.label)}</span>${u.access_end && st.ok && u.role !== 'admin' ? ' &nbsp; <small>Access until ' + esc(fmt(u.access_end)) + '</small>' : ''}</p>${body}</div>`));
+});
+
+// ---------- email alerts ----------
+async function notify(kind, u, extra) {
+  try {
+    if (!mailer.configured()) return;
+    extra = extra || {};
+    const mail = emails.build(kind, u, Object.assign({ appUrl: APP_URL || ('http://localhost:' + (process.env.PORT || 3000)), contact: CONTACT_EMAIL, trialDays: TRIAL_DAYS }, extra));
+    if (mail.to === 'user' && !SEND_USER_EMAILS) return;
+    const to = mail.to === 'admin' ? ADMIN_ALERT : u.email;
+    if (!to) return;
+    const ref = extra.ref ? String(extra.ref) : null;
+    if (ref) {
+      const dup = await q(`SELECT 1 FROM email_log WHERE user_id=$1 AND kind=$2 AND ref=$3 AND status='sent' LIMIT 1`, [u.id, kind, ref]);
+      if (dup.rows.length) return;
+    }
+    const r = await mailer.send({ to, subject: mail.subject, text: mail.text, html: mail.html, replyTo: CONTACT_EMAIL.includes('@') ? CONTACT_EMAIL : undefined });
+    await q(`INSERT INTO email_log (user_id,kind,ref,to_email,subject,status,error) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+      [u.id, kind, ref, to, mail.subject, r.ok ? 'sent' : 'failed', r.ok ? null : r.error]);
+  } catch (e) { console.error('notify failed:', kind, e.message); }
+}
+
+// Looks for trials and subscriptions that are ending or have ended. Safe to run often: each email is sent once.
+async function runNotifications() {
+  const out = { trial_ending: 0, sub_ending: 0, ended: 0 };
+  if (!mailer.configured()) return out;
+  const iso = d => new Date(d).toISOString();
+  const te = await q(`SELECT u.* FROM users u WHERE u.role='user' AND u.status='active' AND u.access_type='trial'
+    AND u.access_end > now() AND u.access_end < now() + interval '24 hours'
+    AND EXISTS (SELECT 1 FROM access_grants g WHERE g.user_id=u.id AND g.grant_type='trial' AND g.ends_at=u.access_end AND g.starts_at < now() - interval '6 hours')`);
+  for (const u of te.rows) { await notify('user_trial_ending', u, { end: u.access_end, ref: iso(u.access_end) }); out.trial_ending++; }
+  const se = await q(`SELECT * FROM users WHERE role='user' AND status='active' AND access_type='subscription'
+    AND access_end > now() AND access_end < now() + interval '7 days'`);
+  for (const u of se.rows) {
+    const dl = Math.max(1, daysLeft(u.access_end));
+    await notify('user_sub_ending', u, { end: u.access_end, daysLeft: dl, ref: iso(u.access_end) });
+    await notify('admin_sub_ending', u, { end: u.access_end, daysLeft: dl, ref: iso(u.access_end) }); out.sub_ending++;
+  }
+  const en = await q(`SELECT * FROM users WHERE role='user' AND status='active' AND access_type IN ('trial','subscription')
+    AND access_end < now() AND access_end > now() - interval '3 days'`);
+  for (const u of en.rows) {
+    const qc = (await q('SELECT count(*)::int AS n FROM queries WHERE user_id=$1', [u.id])).rows[0].n;
+    await notify('user_access_ended', u, { end: u.access_end, ref: iso(u.access_end) });
+    await notify('admin_access_ended', u, { end: u.access_end, type: u.access_type, queryCount: qc, ref: iso(u.access_end) }); out.ended++;
+  }
+  return out;
+}
+
+app.get('/cron/notify', async (req, res) => {
+  const key = String(req.query.key || '');
+  if (!CRON_KEY || !key) return res.status(404).send('Not found');
+  const a = crypto.createHash('sha256').update(key).digest(), b = crypto.createHash('sha256').update(CRON_KEY).digest();
+  if (!crypto.timingSafeEqual(a, b)) return res.status(404).send('Not found');
+  try { res.json({ ok: true, checked: await runNotifications() }); } catch (e) { console.error(e); res.status(500).json({ ok: false }); }
 });
 
 // ---------- shipment form and route comparison ----------
@@ -465,6 +533,8 @@ async function grantTrial(userId, days, note) {
     await client.query(`UPDATE users SET status='active', access_type='trial', access_end=$2 WHERE id=$1`, [userId, end]);
     await client.query(`INSERT INTO access_grants (user_id,grant_type,starts_at,ends_at,note) VALUES ($1,'trial',$2,$3,$4)`, [userId, start, end, note || null]);
     await client.query('COMMIT');
+    const ur = await q('SELECT * FROM users WHERE id=$1', [userId]);
+    notify('user_trial_started', ur.rows[0], { end, days, ref: end.toISOString() });
   } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
 }
 
@@ -569,6 +639,7 @@ app.post('/admin/users/:id/subscription', requireAdmin, async (req, res) => {
     await client.query('COMMIT');
   } catch (e) { await client.query('ROLLBACK'); console.error(e); flash(req, 'err', 'Could not save. Please check the fields.'); return res.redirect('/admin/users/' + u.id); }
   finally { client.release(); }
+  notify('user_sub_active', u, { end, invoiceNo: (b.invoice_no || '').trim(), ref: end.toISOString() });
   flash(req, 'ok', 'Subscription active until ' + fmtDay(end) + '.'); res.redirect('/admin/users/' + u.id);
 });
 
@@ -633,9 +704,34 @@ app.post('/admin/site/testimonials/:id/delete', requireAdmin, async (req, res) =
   await q('DELETE FROM testimonials WHERE id=$1', [parseInt(req.params.id, 10) || 0]); flash(req, 'ok', 'Deleted.'); res.redirect('/admin/site');
 });
 
+// ---------- admin: email status and log ----------
+app.get('/admin/emails', requireAdmin, async (req, res) => {
+  const st = mailer.status();
+  const log = (await q('SELECT * FROM email_log ORDER BY id DESC LIMIT 100')).rows;
+  const trs = log.map(x => `<tr><td>${esc(fmt(x.created_at))}</td><td>${esc(x.kind)}</td><td>${esc(x.to_email)}</td><td>${esc(x.subject)}</td>
+<td><span class="tag ${x.status === 'sent' ? 'active' : 'expired'}">${esc(x.status)}</span>${x.error ? '<br><small>' + esc(x.error) + '</small>' : ''}</td></tr>`).join('');
+  res.send(page(req, 'Emails', `<h1>Email alerts</h1>
+<div class="card"><table>
+<tr><td>Status</td><td>${st.configured ? '<span class="tag active">Connected</span>' : '<span class="tag expired">Not configured</span> &nbsp; <small>Add the email settings on Render (see the setup guide).</small>'}</td></tr>
+<tr><td>Provider</td><td>${esc(st.provider)}</td></tr><tr><td>Sending from</td><td>${esc(st.fromName)} &lt;${esc(st.fromEmail)}&gt;</td></tr>
+<tr><td>Admin alerts go to</td><td>${esc(ADMIN_ALERT || 'not set')}</td></tr>
+<tr><td>Emails to customers</td><td>${SEND_USER_EMAILS ? 'On' : 'Off (set SEND_USER_EMAILS to yes once your own domain is verified)'}</td></tr>
+<tr><td>Trial and renewal checks</td><td>Every 30 minutes while the app is running${CRON_KEY ? ', and when /cron/notify is called' : ''}</td></tr></table>
+<form method="post" action="/admin/emails/test">${csrfField(req)}<button class="btn"${st.configured ? '' : ' disabled'}>Send a test email to me</button></form></div>
+<div class="card"><h2>Recent emails</h2><table><tr><th>When</th><th>Type</th><th>To</th><th>Subject</th><th>Result</th></tr>${trs || '<tr><td colspan="5">Nothing sent yet.</td></tr>'}</table></div>`));
+});
+app.post('/admin/emails/test', requireAdmin, async (req, res) => {
+  if (!mailer.configured() || !ADMIN_ALERT) { flash(req, 'err', 'Email is not configured yet.'); return res.redirect('/admin/emails'); }
+  const r = await mailer.send({ to: ADMIN_ALERT, subject: 'Test email from GCC Route Compare', text: 'This is a test. Your email alerts are working.', html: '<p>This is a test. Your email alerts are working.</p>' });
+  await q(`INSERT INTO email_log (user_id,kind,to_email,subject,status,error) VALUES (NULL,'test',$1,$2,$3,$4)`, [ADMIN_ALERT, 'Test email from GCC Route Compare', r.ok ? 'sent' : 'failed', r.ok ? null : r.error]);
+  flash(req, r.ok ? 'ok' : 'err', r.ok ? 'Test email sent to ' + ADMIN_ALERT + '. Check your inbox and spam folder.' : 'Sending failed: ' + r.error);
+  res.redirect('/admin/emails');
+});
+
 // ---------- errors and start ----------
 app.use((err, req, res, next) => { console.error(err); res.status(500).send('Something went wrong. Please try again.'); });
 const port = process.env.PORT || 3000;
 setInterval(() => q(`DELETE FROM queries WHERE created_at < now() - interval '${HISTORY_DAYS} days'`).catch(() => {}), 6 * 3600 * 1000);
-initDb().then(() => app.listen(port, () => console.log('Listening on ' + port)))
+setInterval(() => runNotifications().catch(e => console.error('notify run failed:', e.message)), 30 * 60 * 1000);
+initDb().then(() => { app.listen(port, () => console.log('Listening on ' + port)); setTimeout(() => runNotifications().catch(() => {}), 20000); })
   .catch(e => { console.error('Startup failed:', e.message); process.exit(1); });
