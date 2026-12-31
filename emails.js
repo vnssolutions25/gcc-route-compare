@@ -21,12 +21,8 @@ function build(kind, u, c) {
   const adminLink = ['Open in admin', app + '/admin/users/' + u.id];
   const userLink = ['Open GCC Route Compare', app + '/app'];
   const detail = [['Name', u.name], ['Job title', u.job_title], ['Company', u.company], ['Country', u.country || '-'], ['Email', u.email]];
-  let to = 'user', subject, heading, paras, button = null, rows = null, essential = false;
+  let to = 'user', subject, heading, paras, button = null, rows = null;
   switch (kind) {
-    case 'user_password_reset':
-      essential = true; subject = 'Reset your password'; heading = 'Reset your password';
-      paras = ['We received a request to reset the password for your GCC Route Compare account.', 'Use the button below to choose a new password. The link works once and expires in ' + c.minutes + ' minutes.', 'If you did not ask for this, you can ignore this email. Your password will stay the same.'];
-      button = ['Choose a new password', c.link]; break;
     case 'admin_new_signup':
       to = 'admin'; subject = 'New sign-up: ' + name + ', ' + company; heading = 'New sign-up request';
       paras = [c.autoTrial ? 'This person has been given the full-access trial automatically.' : 'This person is waiting for your approval. Open the account to start their ' + c.trialDays + '-day trial.'];
@@ -64,7 +60,7 @@ function build(kind, u, c) {
       button = adminLink; rows = detail; break;
     default: throw new Error('Unknown email kind ' + kind);
   }
-  return { to, subject, essential, text: plain(heading, paras, button, rows), html: wrap(heading, paras, button, rows) };
+  return { to, subject, text: plain(heading, paras, button, rows), html: wrap(heading, paras, button, rows) };
 }
 
 module.exports = { build };

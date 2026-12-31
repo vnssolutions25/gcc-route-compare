@@ -12,6 +12,7 @@ const landing = require('./landing');
 const pdf = require('./pdf');
 const mailer = require('./mailer');
 const emails = require('./emails');
+const feeds = require('./feeds');
 
 // ---------- settings (change these on Render, not in code) ----------
 const TRIAL_DAYS = parseInt(process.env.TRIAL_DAYS || '3', 10);
@@ -88,6 +89,7 @@ async function initDb() {
     token_hash TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL, used_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT now()
   )`);
   await q(`CREATE INDEX IF NOT EXISTS password_resets_hash_idx ON password_resets (token_hash)`);
+  await feeds.init(q);
   // first admin account, created once from settings
   const ae = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
   const ap = process.env.ADMIN_PASSWORD || '';
@@ -176,7 +178,7 @@ function page(req, title, body, opts) {
   opts = opts || {};
   const u = req.user;
   const nav = u
-    ? `<a href="/app">Dashboard</a>${u.role === 'admin' ? '<a href="/admin">Admin</a><a href="/admin/site">Site content</a><a href="/admin/emails">Emails</a>' : ''}
+    ? `<a href="/app">Dashboard</a>${u.role === 'admin' ? '<a href="/admin">Admin</a><a href="/admin/site">Site content</a><a href="/admin/emails">Emails</a><a href="/admin/feeds">Data feeds</a>' : ''}
        <form method="post" action="/logout" style="display:inline">${csrfField(req)}<button>Sign out</button></form>`
     : `<a href="/login">Sign in</a><a href="/signup">Create account</a>`;
   const warn = (u && u.role === 'admin' && process.env.ADMIN_RESET_PASSWORD) ? '<div class="msg err"><b>Security warning:</b> the setting ADMIN_RESET_PASSWORD is still on Render. Delete it now, otherwise your admin password is reset at every restart.</div>' : '';
@@ -490,7 +492,7 @@ app.get('/cron/notify', async (req, res) => {
   if (!CRON_KEY || !key) return res.status(404).send('Not found');
   const a = crypto.createHash('sha256').update(key).digest(), b = crypto.createHash('sha256').update(CRON_KEY).digest();
   if (!crypto.timingSafeEqual(a, b)) return res.status(404).send('Not found');
-  try { res.json({ ok: true, checked: await runNotifications() }); } catch (e) { console.error(e); res.status(500).json({ ok: false }); }
+  try { res.json({ ok: true, checked: await runNotifications(), roads: await feeds.refreshAll(q) }); } catch (e) { console.error(e); res.status(500).json({ ok: false }); }
 });
 
 // ---------- shipment form and route comparison ----------
@@ -566,12 +568,12 @@ ${g('Insurance and contingency', c.insurance)}${s('Cargo and war-risk insurance'
 <tr class="t"><td>Total lead time</td><td class="n">${dayTxt(r.totalDays)}</td></tr></table>`;
   const risk = `<table class="dt"><tr><th>Route and risk</th><th style="text-align:right">Level</th></tr>
 ${r.corridors.map(k => `<tr><td>${esc(k.name)} <small>${k.days} days at sea</small></td><td class="n"><span class="risk r${k.level}">${esc(DATA.levels[k.level])}</span></td></tr>`).join('')}
-<tr><td>Road via ${esc(r.via)}<br><small>${r.km > 100 ? '~' + r.km.toLocaleString('en-US') + ' km, ' : ''}${r.crossings} border crossing${r.crossings === 1 ? '' : 's'}</small></td><td class="n"></td></tr></table>`;
+<tr><td>Road via ${esc(r.via)}<br><small>${r.km > 100 ? '~' + r.km.toLocaleString('en-US') + ' km, ' : ''}${r.crossings} border crossing${r.crossings === 1 ? '' : 's'}</small><br><small>${r.roadLive ? 'Distance and driving time: live (Google Routes)' : 'Distance and driving time: sample values'}</small></td><td class="n"></td></tr></table>`;
   return `<div class="dgrid"><div>${cost}</div><div>${time}</div><div>${risk}</div></div>`;
 }
 
-function resultsPage(req, row) {
-  const p = row.params, out = engine.compute(p);
+function resultsPage(req, row, live) {
+  const p = row.params, out = engine.compute(p, live);
   const find = id => out.routes.find(r => r.id === id);
   const sum = (title, r, val) => `<div class="card pick"><small>${title}</small><br><b>${esc(r.name)}</b><br>${val}</div>`;
   const trs = out.routes.map(r => `<tr${r.baseline ? ' class="base"' : ''}>
@@ -582,7 +584,7 @@ function resultsPage(req, row) {
 <tr class="drow" id="d-${esc(r.id)}" hidden><td colspan="5">${detailHtml(r)}</td></tr>`).join('');
   const profile = `${esc(DATA.origins[p.origin].name)} to ${esc(DATA.destinations[p.dest].name)} &middot; ${esc(engine.SIZES[p.size])}${p.size === 'lcl' ? ' (' + esc(p.cbm) + ' CBM)' : p.qty > 1 ? ' x ' + esc(p.qty) : ''} &middot; ${p.cargo === 'hazardous' ? 'Hazardous' : 'General'}, ${p.temp === 'reefer' ? 'reefer' : 'dry'} &middot; cargo value ${esc(usd(p.value))}${p.description ? ' &middot; ' + esc(p.description) : ''}`;
   return page(req, 'Route comparison', `<h1>Route comparison</h1>
-<div class="card"><p>${profile}</p><p><small>Calculated ${esc(fmt(new Date()))}. ${esc(DATA.label)} (data as of ${esc(DATA.asOf)}). Costs and lead times are indicative.</small></p>
+<div class="card"><p>${profile}</p><p><small>Calculated ${esc(fmt(new Date()))}. ${esc(DATA.label)} (data as of ${esc(DATA.asOf)}). Costs and lead times are indicative.<br>Road distance and driving time: ${out.liveInfo.legs ? 'live from Google Routes for ' + out.liveInfo.legs + ' of ' + out.liveInfo.total + ' routes (updated ' + esc(fmtDay(out.liveInfo.fetchedAt)) + ')' : 'sample values'}.</small></p>
 <a class="btn" href="/app/queries/${row.id}/pdf">Download PDF report</a> <a class="btn alt" href="/app/shipment">New comparison</a> <a class="btn alt" href="/app/queries">My past queries</a></div>
 <div class="row3">${sum('Lowest risk', find(out.safest), usd(find(out.safest).total) + ' &middot; ' + dayTxt(find(out.safest).totalDays))}
 ${sum('Lowest cost', find(out.cheapest), usd(find(out.cheapest).total) + ' &middot; risk: ' + esc(find(out.cheapest).levelName))}
@@ -615,13 +617,13 @@ async function loadQueryFor(req, res) {
 
 app.get('/app/queries/:id', requireAccess, async (req, res) => {
   const row = await loadQueryFor(req, res); if (!row) return;
-  res.send(resultsPage(req, row));
+  res.send(resultsPage(req, row, await feeds.getRoad(q)));
 });
 
 app.get('/app/queries/:id/pdf', requireAccess, async (req, res) => {
   const row = await loadQueryFor(req, res); if (!row) return;
   const owner = (await q('SELECT name, job_title, company, email FROM users WHERE id=$1', [row.user_id])).rows[0];
-  pdf.build(res, { row, user: owner, out: engine.compute(row.params), DATA, SIZES: engine.SIZES, filename: 'GCC-route-comparison-' + row.id + '.pdf' });
+  pdf.build(res, { row, user: owner, out: engine.compute(row.params, await feeds.getRoad(q)), DATA, SIZES: engine.SIZES, filename: 'GCC-route-comparison-' + row.id + '.pdf' });
 });
 
 // ---------- admin ----------
@@ -811,6 +813,38 @@ app.post('/admin/site/testimonials/:id/delete', requireAdmin, async (req, res) =
   await q('DELETE FROM testimonials WHERE id=$1', [parseInt(req.params.id, 10) || 0]); flash(req, 'ok', 'Deleted.'); res.redirect('/admin/site');
 });
 
+// ---------- admin: live data feeds ----------
+app.get('/admin/feeds', requireAdmin, async (req, res) => {
+  const st = await feeds.status(q);
+  const tag = s => `<span class="tag ${s === 'ok' ? 'active' : s === 'flagged' ? 'pending' : 'expired'}">${esc(s)}</span>`;
+  const trs = st.legs.map(l => `<tr><td>${esc(l.portName)}<br><small>to ${esc(l.destName)}</small></td><td>${l.sampleKm.toLocaleString('en-US')}</td>
+<td>${l.km != null ? l.km.toLocaleString('en-US') : '-'}</td><td>${l.hours != null ? l.hours.toFixed(1) : '-'}</td><td>${tag(l.status)}${l.accepted && l.status === 'flagged' ? ' <small>accepted</small>' : ''}</td>
+<td>${esc(fmtDay(l.fetchedAt))}</td><td><small>${esc(l.note)}</small></td>
+<td>${l.status === 'flagged' ? `<form method="post" action="/admin/feeds/accept" style="display:inline">${csrfField(req)}<input type="hidden" name="dest" value="${esc(l.dest)}"><input type="hidden" name="port" value="${esc(l.port)}"><input type="hidden" name="value" value="${l.accepted ? '0' : '1'}"><button class="btn alt sm">${l.accepted ? 'Ignore live value' : 'Accept live value'}</button></form>` : ''}</td></tr>`).join('');
+  res.send(page(req, 'Data feeds', `<h1>Data feeds</h1>
+<div class="card"><h2>Road distance and driving time (Google Routes API)</h2><table>
+<tr><td>Status</td><td>${st.configured ? '<span class="tag active">Connected</span>' : '<span class="tag expired">Not configured</span> &nbsp; <small>Add GOOGLE_ROUTES_API_KEY on Render. Until then, sample distances are used.</small>'}</td></tr>
+<tr><td>Calls this month</td><td>${st.used} of ${st.cap} (safety limit set by you; Google's free allowance is much higher)</td></tr>
+<tr><td>Refresh</td><td>Each road leg is refreshed every ${st.refreshDays} days. Your users' searches never call Google, so usage does not grow with traffic.</td></tr></table>
+<form method="post" action="/admin/feeds/refresh">${csrfField(req)}<button class="btn"${st.configured ? '' : ' disabled'}>Refresh all road legs now</button></form></div>
+<div class="card"><h2>Road legs</h2><div class="scroll"><table><tr><th>Route leg</th><th>Sample km</th><th>Live km</th><th>Driving hours</th><th>Status</th><th>Updated</th><th>Note</th><th></th></tr>${trs}</table></div>
+<p><small>Flagged legs differ a lot from the sample distance (for example because of a wrong coordinate) and are not used until you accept them. Border crossings and per-km rates are still your own assumptions.</small></p></div>
+<div class="card"><h2>Other data</h2><table>
+<tr><td>Ocean freight and surcharges</td><td>Sample rate card</td></tr><tr><td>Sea transit time</td><td>Sample schedule data</td></tr>
+<tr><td>Port, border, permits, insurance</td><td>Sample rate card</td></tr><tr><td>Security risk level</td><td>Sample levels on the JMIC scale</td></tr></table></div>`));
+});
+app.post('/admin/feeds/refresh', requireAdmin, async (req, res) => {
+  const r = await feeds.refreshAll(q, { force: true });
+  flash(req, r.reason && !r.refreshed && !r.flagged ? 'err' : 'ok', r.reason && !r.refreshed && !r.flagged ? 'Nothing refreshed: ' + r.reason + '.' :
+    'Refreshed ' + r.refreshed + ' legs' + (r.flagged ? ', ' + r.flagged + ' flagged for your review' : '') + (r.failed ? ', ' + r.failed + ' failed (see notes below)' : '') + (r.reason ? '. Stopped early: ' + r.reason : '') + '.');
+  res.redirect('/admin/feeds');
+});
+app.post('/admin/feeds/accept', requireAdmin, async (req, res) => {
+  const d = String(req.body.dest || ''), p = String(req.body.port || '');
+  if (DATA.inland[d] && DATA.inland[d][p]) await feeds.setAccepted(q, d, p, req.body.value === '1');
+  res.redirect('/admin/feeds');
+});
+
 // ---------- admin: email status and log ----------
 app.get('/admin/emails', requireAdmin, async (req, res) => {
   const st = mailer.status();
@@ -839,6 +873,7 @@ app.post('/admin/emails/test', requireAdmin, async (req, res) => {
 app.use((err, req, res, next) => { console.error(err); res.status(500).send('Something went wrong. Please try again.'); });
 const port = process.env.PORT || 3000;
 setInterval(() => q(`DELETE FROM queries WHERE created_at < now() - interval '${HISTORY_DAYS} days'`).catch(() => {}), 6 * 3600 * 1000);
+setInterval(() => feeds.refreshAll(q).catch(e => console.error('feed refresh failed:', e.message)), 6 * 3600 * 1000);
 setInterval(() => runNotifications().catch(e => console.error('notify run failed:', e.message)), 30 * 60 * 1000);
-initDb().then(() => { app.listen(port, () => console.log('Listening on ' + port)); setTimeout(() => runNotifications().catch(() => {}), 20000); })
+initDb().then(() => { app.listen(port, () => console.log('Listening on ' + port)); setTimeout(() => runNotifications().catch(() => {}), 20000); setTimeout(() => feeds.refreshAll(q).catch(() => {}), 40000); })
   .catch(e => { console.error('Startup failed:', e.message); process.exit(1); });

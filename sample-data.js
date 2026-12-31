@@ -75,3 +75,11 @@ module.exports = {
     contingencyBase: 0.03, contingencyPerLevel: 0.015
   }
 };
+
+// Approximate coordinates, used to ask Google Routes for road distance and driving time. Please verify.
+const PORT_LL = { dammam: [26.4993, 50.2021], shuwaikh: [29.3550, 47.9400], hamad: [25.0000, 51.6000], khorfakkan: [25.3586, 56.3637], sohar: [24.4700, 56.6300], salalah: [16.9400, 54.0000], jeddah: [21.4800, 39.1600], aqaba: [29.5200, 35.0000] };
+const DEST_LL = { riyadh: [24.7136, 46.6753], kuwait: [29.3759, 47.9774], doha: [25.2854, 51.5310] };
+Object.keys(PORT_LL).forEach(k => { module.exports.ports[k].latlng = PORT_LL[k]; });
+Object.keys(DEST_LL).forEach(k => { module.exports.destinations[k].latlng = DEST_LL[k]; });
+// How road time is worked out when live driving time is available
+module.exports.rates.inlandTime = { truckFactor: 1.2, hoursPerDay: 11, borderWaitDays: 0.75, bufferDays: 0.5, minDays: 1 };

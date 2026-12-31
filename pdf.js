@@ -90,7 +90,7 @@ function build(res, ctx) {
     doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(10.5).text(r.name, L + 8, y + 6, { width: 560, lineBreak: false, ellipsis: true });
     chip(r.levelName, L + W - 98, y + 4.5, 90, r.level);
     y += 26;
-    doc.fillColor(GREY).font('Helvetica').fontSize(8.5).text('Road via ' + r.via + (r.km > 100 ? ', about ' + num(r.km) + ' km' : '') + ', ' + r.crossings + ' border crossing' + (r.crossings === 1 ? '' : 's') + '.   Highest risk exposure: ' + r.topCorridor + ' (about ' + r.exposureAtTop + ' days).', L, y, { width: W, lineBreak: false, ellipsis: true });
+    doc.fillColor(GREY).font('Helvetica').fontSize(8.5).text('Road via ' + r.via + (r.km > 100 ? ', about ' + num(r.km) + ' km' : '') + (r.roadLive ? ' (live Google Routes data)' : ' (sample distance)') + ', ' + r.crossings + ' border crossing' + (r.crossings === 1 ? '' : 's') + '.   Highest risk exposure: ' + r.topCorridor + ' (about ' + r.exposureAtTop + ' days).', L, y, { width: W, lineBreak: false, ellipsis: true });
     y += 15;
     const c = r.cost, g = (t, v) => ({ bold: true, fill: '#DCE8F1', cells: [{ t }, { t: num(v), align: 'right' }, ''] });
     const s = (t, v, n) => ({ cells: [{ t, indent: 10 }, { t: num(v), align: 'right' }, { t: n || '', color: GREY }] });
@@ -123,7 +123,10 @@ function build(res, ctx) {
     ['Ocean freight and surcharges', 'Pilot rate card (sample, illustrative)', 'Live freight rate feeds planned; surcharges scale with the sea risk level'],
     ['Sea transit time', 'Pilot schedule data (sample)', 'Live sailing schedule feeds planned'],
     ['Port and clearance fees', 'Pilot rate card (sample)', 'Origin handling, destination port charges and customs clearance'],
-    ['Inland haul and road time', 'Distance x per-km rate (sample); border waits assumed', 'Live road routing feed planned'],
+    out.liveInfo && out.liveInfo.legs > 0
+      ? ['Inland distance and driving time', 'Google Routes API (live), updated ' + String(out.liveInfo.fetchedAt).slice(0, 10) + ' for ' + out.liveInfo.legs + ' of ' + out.liveInfo.total + ' routes', 'Truck time = driving time x 1.2, 11 driving hours a day, plus border waits (sample assumptions)']
+      : ['Inland distance and driving time', 'Distance x per-km rate (sample); border waits assumed', 'Live road routing feed planned'],
+    ['Inland haul cost', 'Distance x per-km trucking rate (sample rate card)', 'Per-km rates are pilot assumptions, not live quotes'],
     ['Border and permits', 'Per-crossing allowance (sample)', 'Varies by cargo type; hazardous and out-of-gauge loads attract higher fees'],
     ['Insurance and contingency', 'Percentage of cargo value and of freight (sample)', 'War-risk premium and contingency rise with the route risk level'],
     ['Security risk level', 'Sample levels on the JMIC scale', 'Live scoring from JMIC advisories planned']

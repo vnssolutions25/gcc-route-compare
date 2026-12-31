@@ -37,7 +37,13 @@ function multipliers(inp) {
   return m;
 }
 
-function compute(inp) {
+function roadDays(hours, crossings) {
+  const T = R.inlandTime;
+  return Math.max(T.minDays, Math.round((hours * T.truckFactor / T.hoursPerDay + crossings * T.borderWaitDays + T.bufferDays) * 2) / 2);
+}
+
+// live (optional): { road: { 'dest:port': { km, hours, fetchedAt } } } from the live feeds
+function compute(inp, live) {
   const isLcl = inp.size === 'lcl', k = inp.size === 'fcl20' || isLcl ? 'c20' : 'c40';
   const hc = inp.size === 'fcl40hc' ? 1.05 : 1;
   const share = isLcl ? Math.max(inp.cbm, 2) / 28 : 1;        // share of a 20 ft container used
@@ -48,6 +54,8 @@ function compute(inp) {
 
   Object.keys(legs).forEach(pid => {
     const p = D.ports[pid], leg = legs[pid];
+    const lv = live && live.road && live.road[inp.dest + ':' + pid];
+    const km = lv ? lv.km : leg.km, inlandDays = lv ? roadDays(lv.hours, leg.crossings) : leg.days;
     const corr = p.exposure.map(e => ({ name: D.corridors[e.c].name, level: D.corridors[e.c].level, days: e.days }));
     const seaLevel = Math.max.apply(null, corr.map(c => c.level));
     const level = Math.max(seaLevel, leg.roadRisk || 1);
@@ -58,7 +66,7 @@ function compute(inp) {
     const originC = R.origin[k] * lclF * m.port * qty;
     const destPort = p.port[k] * hc * lclF * m.port * qty;
     const clearance = (R.clearance + 40 * (qty - 1)) * (isLcl ? 0.6 : 1) * (haz ? 1.5 : 1);
-    const inlandRaw = leg.km * R.roadPerKm[k] * m.inland * (isLcl ? Math.min(1, share) * 1.4 : 1);
+    const inlandRaw = km * R.roadPerKm[k] * m.inland * (isLcl ? Math.min(1, share) * 1.4 : 1);
     const inland = Math.max(R.minInland, inlandRaw) * qty;
     const border = leg.crossings * R.borderPerCrossing * m.border * (isLcl ? Math.max(0.3, Math.min(1, share)) : 1) * qty;
 
@@ -71,13 +79,13 @@ function compute(inp) {
       origin: R.origin.days + (isLcl ? 5 : 0),
       sea: p.seaDays,
       port: p.portDays + (isLcl ? 3 : 0) + (haz ? 1 : 0),
-      inland: leg.days
+      inland: inlandDays
     };
     const totalDays = days.origin + days.sea + days.port + days.inland;
     const r = Math.round;
     routes.push({
       id: pid, baseline: !!p.baseline, name: p.baseline ? 'Baseline: ' + p.name + ' via Hormuz' : p.name + ' + road',
-      via: leg.via, km: leg.km, crossings: leg.crossings,
+      via: leg.via, km: km, crossings: leg.crossings, roadLive: !!lv, roadFetched: lv ? lv.fetchedAt : null,
       level, levelName: D.levels[level], corridors: corr, topCorridor: top.map(c => c.name).join(', '),
       exposureAtTop: top.reduce((a, c) => a + c.days, 0),
       cost: {
@@ -105,7 +113,9 @@ function compute(inp) {
   if (isLcl) warnings.push('LCL to inland destinations depends on consolidator availability; timings include consolidation and deconsolidation.');
   if (inp.temp === 'reefer') warnings.push('Reefer: confirm plug capacity at the port and reefer trucking availability.');
   warnings.push('Excludes import duties and taxes, demurrage and detention, and haulage to the origin port.');
-  return { routes, warnings, cheapest, fastest, safest };
+  const liveRoutes = routes.filter(r => r.roadLive);
+  const liveInfo = { legs: liveRoutes.length, total: routes.length, fetchedAt: liveRoutes.reduce((m, r) => (!m || new Date(r.roadFetched) > new Date(m) ? r.roadFetched : m), null) };
+  return { routes, warnings, cheapest, fastest, safest, liveInfo };
 }
 
 module.exports = { validate, compute, SIZES };
