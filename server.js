@@ -83,6 +83,11 @@ async function initDb() {
     status TEXT NOT NULL, error TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now()
   )`);
   await q(`CREATE INDEX IF NOT EXISTS email_log_idx ON email_log (user_id, kind, ref)`);
+  await q(`CREATE TABLE IF NOT EXISTS password_resets (
+    id SERIAL PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL, used_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )`);
+  await q(`CREATE INDEX IF NOT EXISTS password_resets_hash_idx ON password_resets (token_hash)`);
   // first admin account, created once from settings
   const ae = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
   const ap = process.env.ADMIN_PASSWORD || '';
@@ -93,6 +98,20 @@ async function initDb() {
       await q(`INSERT INTO users (name,email,password_hash,company,job_title,role,status)
                VALUES ('Administrator',$1,$2,'VnS Solutions','Admin','admin','active')`, [ae, hash]);
       console.log('Admin account created for ' + ae);
+    }
+  }
+  // Emergency recovery: sets the admin password from a Render setting. Remove the setting afterwards.
+  const rp = process.env.ADMIN_RESET_PASSWORD || '';
+  if (ae && rp) {
+    if (rp.length < 8) console.error('ADMIN_RESET_PASSWORD must have at least 8 characters, so it was ignored.');
+    else {
+      const hash = await bcrypt.hash(rp, 12);
+      const ex = await q('SELECT id FROM users WHERE lower(email)=$1', [ae]);
+      let uid;
+      if (ex.rows.length) { uid = ex.rows[0].id; await q(`UPDATE users SET password_hash=$2, role='admin', status='active' WHERE id=$1`, [uid, hash]); }
+      else uid = (await q(`INSERT INTO users (name,email,password_hash,company,job_title,role,status) VALUES ('Administrator',$1,$2,'VnS Solutions','Admin','admin','active') RETURNING id`, [ae, hash])).rows[0].id;
+      try { await q(`DELETE FROM session WHERE (sess->>'uid')::int=$1`, [uid]); } catch (e) { /* session table may not exist yet */ }
+      console.log('Admin password reset for ' + ae + '. Remove ADMIN_RESET_PASSWORD from the settings now.');
     }
   }
 }
@@ -160,7 +179,8 @@ function page(req, title, body, opts) {
     ? `<a href="/app">Dashboard</a>${u.role === 'admin' ? '<a href="/admin">Admin</a><a href="/admin/site">Site content</a><a href="/admin/emails">Emails</a>' : ''}
        <form method="post" action="/logout" style="display:inline">${csrfField(req)}<button>Sign out</button></form>`
     : `<a href="/login">Sign in</a><a href="/signup">Create account</a>`;
-  const fl = req.session.flash ? `<div class="msg ${req.session.flash.type}">${esc(req.session.flash.text)}</div>` : '';
+  const warn = (u && u.role === 'admin' && process.env.ADMIN_RESET_PASSWORD) ? '<div class="msg err"><b>Security warning:</b> the setting ADMIN_RESET_PASSWORD is still on Render. Delete it now, otherwise your admin password is reset at every restart.</div>' : '';
+  const fl = warn + (req.session.flash ? `<div class="msg ${req.session.flash.type}">${esc(req.session.flash.text)}</div>` : '');
   delete req.session.flash;
   const content = opts.wide ? (fl ? `<main>${fl}</main>` : '') + body : `<main>${fl}${body}</main>`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -305,7 +325,7 @@ app.get('/login', (req, res) => {
 <label>Email</label><input name="email" type="email" required>
 <label>Password</label><input name="password" type="password" required>
 <button class="btn">Sign in</button></form>
-<p><small>New here? <a href="/signup">Create an account</a></small></p></div>`));
+<p><small><a href="/forgot">Forgot your password?</a> &nbsp;|&nbsp; New here? <a href="/signup">Create an account</a></small></p></div>`));
 });
 
 app.post('/login', async (req, res) => {
@@ -335,8 +355,88 @@ app.get('/app', requireLogin, (req, res) => {
   const body = st.ok
     ? `<p>Full access is active.</p><a class="btn" href="/app/shipment">Compare routes</a> <a class="btn alt" href="/app/queries">My past queries (${HISTORY_DAYS} days)</a>`
     : `<p>${esc(msgs[st.key] || '')}</p>`;
-  res.send(page(req, 'Dashboard', `<div class="card"><h1>Welcome, ${esc(u.name)}</h1>
+  res.send(page(req, 'Dashboard', `<div class="card"><h1>Welcome, ${esc(u.name)}</h1><p><small><a href="/app/password">Change password</a></small></p>
 <p>Status: <span class="tag ${esc(st.key)}">${esc(st.label)}</span>${u.access_end && st.ok && u.role !== 'admin' ? ' &nbsp; <small>Access until ' + esc(fmt(u.access_end)) + '</small>' : ''}</p>${body}</div>`));
+});
+
+// ---------- password reset and change ----------
+const RESET_MINUTES = 60;
+const limiter = new Map();
+function limited(key, max, windowMs) {
+  const now = Date.now(), l = (limiter.get(key) || []).filter(x => now - x < windowMs);
+  if (l.length >= max) { limiter.set(key, l); return true; }
+  l.push(now); limiter.set(key, l); return false;
+}
+const sha = s => crypto.createHash('sha256').update(s).digest('hex');
+const baseUrl = req => APP_URL || (req.protocol + '://' + req.get('host'));
+async function createResetToken(userId) {
+  const token = crypto.randomBytes(32).toString('hex');
+  await q(`UPDATE password_resets SET used_at=now() WHERE user_id=$1 AND used_at IS NULL`, [userId]);
+  await q(`INSERT INTO password_resets (user_id, token_hash, expires_at) VALUES ($1,$2, now() + interval '${RESET_MINUTES} minutes')`, [userId, sha(token)]);
+  return token;
+}
+async function findResetToken(token) {
+  if (!/^[a-f0-9]{64}$/.test(token || '')) return null;
+  const r = await q(`SELECT * FROM password_resets WHERE token_hash=$1 AND used_at IS NULL AND expires_at > now()`, [sha(token)]);
+  return r.rows[0] || null;
+}
+const dropSessions = async (userId, exceptSid) => { try { await q(`DELETE FROM session WHERE (sess->>'uid')::int=$1 AND sid <> $2`, [userId, exceptSid || '']); } catch (e) { /* ignore */ } };
+const pwOk = (a, b) => { if (!a || a.length < 8) return 'The password must have at least 8 characters.'; if (a.length > 100) return 'The password is too long.'; if (a !== b) return 'The two passwords do not match.'; return null; };
+
+app.get('/forgot', (req, res) => res.send(page(req, 'Forgot password', `<div class="card" style="max-width:460px"><h1>Forgot your password?</h1>
+<p>Enter your email and we will send you a link to choose a new one.</p>
+<form method="post" action="/forgot">${csrfField(req)}<label>Email</label><input name="email" type="email" required maxlength="160"><button class="btn">Send reset link</button></form>
+<p><small><a href="/login">Back to sign in</a></small></p></div>`)));
+
+app.post('/forgot', async (req, res) => {
+  const email = (req.body.email || '').trim().toLowerCase();
+  const blocked = limited('ip:' + req.ip, 10, 3600000) || limited('em:' + email, 3, 3600000);
+  if (!blocked && email) {
+    const r = await q('SELECT * FROM users WHERE lower(email)=$1', [email]);
+    if (r.rows.length) {
+      const token = await createResetToken(r.rows[0].id);
+      notify('user_password_reset', r.rows[0], { link: baseUrl(req) + '/reset?token=' + token, minutes: RESET_MINUTES });
+    }
+  }
+  res.send(page(req, 'Check your email', `<div class="card" style="max-width:520px"><h1>Check your email</h1>
+<p>If an account exists for that address, we have sent a link to reset the password. It works once and expires in ${RESET_MINUTES} minutes.</p>
+<p><small>Nothing arrived? Check your spam folder, or contact ${esc(CONTACT_EMAIL)}.</small></p><p><a href="/login">Back to sign in</a></p></div>`));
+});
+
+const badLink = req => page(req, 'Link not valid', `<div class="card" style="max-width:520px"><h1>This link is not valid</h1><p>It may have expired or already been used.</p><a class="btn" href="/forgot">Request a new link</a></div>`);
+app.get('/reset', async (req, res) => {
+  const t = String(req.query.token || ''); const row = await findResetToken(t);
+  if (!row) return res.status(400).send(badLink(req));
+  res.send(page(req, 'Choose a new password', `<div class="card" style="max-width:460px"><h1>Choose a new password</h1>
+<form method="post" action="/reset">${csrfField(req)}<input type="hidden" name="token" value="${esc(t)}">
+<label>New password (at least 8 characters)</label><input name="password" type="password" required minlength="8" maxlength="100">
+<label>Repeat the new password</label><input name="password2" type="password" required minlength="8" maxlength="100">
+<button class="btn">Save new password</button></form></div>`));
+});
+app.post('/reset', async (req, res) => {
+  const t = String(req.body.token || ''); const row = await findResetToken(t);
+  if (!row) return res.status(400).send(badLink(req));
+  const err = pwOk(req.body.password, req.body.password2);
+  if (err) { flash(req, 'err', err); return res.redirect('/reset?token=' + encodeURIComponent(t)); }
+  const hash = await bcrypt.hash(req.body.password, 12);
+  await q('UPDATE users SET password_hash=$2 WHERE id=$1', [row.user_id, hash]);
+  await q('UPDATE password_resets SET used_at=now() WHERE user_id=$1 AND used_at IS NULL', [row.user_id]);
+  await dropSessions(row.user_id);
+  flash(req, 'ok', 'Your password has been updated. Please sign in.'); res.redirect('/login');
+});
+
+app.get('/app/password', requireLogin, (req, res) => res.send(page(req, 'Change password', `<div class="card" style="max-width:460px"><h1>Change password</h1>
+<form method="post" action="/app/password">${csrfField(req)}<label>Current password</label><input name="current" type="password" required>
+<label>New password (at least 8 characters)</label><input name="password" type="password" required minlength="8" maxlength="100">
+<label>Repeat the new password</label><input name="password2" type="password" required minlength="8" maxlength="100">
+<button class="btn">Save new password</button></form></div>`)));
+app.post('/app/password', requireLogin, async (req, res) => {
+  if (!(await bcrypt.compare(req.body.current || '', req.user.password_hash))) { flash(req, 'err', 'Your current password is not correct.'); return res.redirect('/app/password'); }
+  const err = pwOk(req.body.password, req.body.password2);
+  if (err) { flash(req, 'err', err); return res.redirect('/app/password'); }
+  await q('UPDATE users SET password_hash=$2 WHERE id=$1', [req.user.id, await bcrypt.hash(req.body.password, 12)]);
+  await dropSessions(req.user.id, req.sessionID);
+  flash(req, 'ok', 'Password changed.'); res.redirect('/app');
 });
 
 // ---------- email alerts ----------
@@ -345,7 +445,7 @@ async function notify(kind, u, extra) {
     if (!mailer.configured()) return;
     extra = extra || {};
     const mail = emails.build(kind, u, Object.assign({ appUrl: APP_URL || ('http://localhost:' + (process.env.PORT || 3000)), contact: CONTACT_EMAIL, trialDays: TRIAL_DAYS }, extra));
-    if (mail.to === 'user' && !SEND_USER_EMAILS) return;
+    if (mail.to === 'user' && !SEND_USER_EMAILS && !mail.essential) return;
     const to = mail.to === 'admin' ? ADMIN_ALERT : u.email;
     if (!to) return;
     const ref = extra.ref ? String(extra.ref) : null;
@@ -608,6 +708,7 @@ app.get('/admin/users/:id', requireAdmin, async (req, res) => {
 <button class="btn ${u.status === 'suspended' ? '' : 'warn'}">${u.status === 'suspended' ? 'Reactivate account' : 'Suspend account'}</button></form></div>
 <div class="card"><h2>Internal notes</h2><form method="post" action="${base}/notes">${csrfField(req)}
 <textarea name="notes" rows="3" maxlength="2000">${esc(u.notes)}</textarea><button class="btn alt">Save notes</button></form></div></div>
+<div class="card"><h2>Password</h2><p><small>Creates a one-time link you can send to the user yourself, for example by WhatsApp or email.</small></p><form method="post" action="${base}/reset-link">${csrfField(req)}<button class="btn alt">Create password reset link</button></form></div>
 <div class="card"><h2>Recent comparisons (last ${HISTORY_DAYS} days)</h2><table><tr><th>Date</th><th>Lane and shipment</th><th></th></tr>${qrows || '<tr><td colspan="3">None yet.</td></tr>'}</table></div>
 <div class="card"><h2>Access history</h2><table><tr><th>Type</th><th>Period</th><th>Invoice</th><th>Amount</th><th>Payment received</th><th>Note</th></tr>${grows || '<tr><td colspan="6">No access granted yet.</td></tr>'}</table></div>`));
 });
@@ -643,6 +744,12 @@ app.post('/admin/users/:id/subscription', requireAdmin, async (req, res) => {
   flash(req, 'ok', 'Subscription active until ' + fmtDay(end) + '.'); res.redirect('/admin/users/' + u.id);
 });
 
+app.post('/admin/users/:id/reset-link', requireAdmin, async (req, res) => {
+  const u = await loadTarget(req, res); if (!u) return;
+  const token = await createResetToken(u.id);
+  flash(req, 'ok', 'Password reset link for ' + u.email + ' (works once, valid ' + RESET_MINUTES + ' minutes): ' + baseUrl(req) + '/reset?token=' + token);
+  res.redirect('/admin/users/' + u.id);
+});
 app.post('/admin/users/:id/suspend', requireAdmin, async (req, res) => {
   const u = await loadTarget(req, res); if (!u) return;
   await q(`UPDATE users SET status='suspended' WHERE id=$1`, [u.id]); flash(req, 'ok', 'Account suspended.'); res.redirect('/admin/users/' + u.id);
