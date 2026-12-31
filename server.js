@@ -826,12 +826,18 @@ app.get('/admin/feeds', requireAdmin, async (req, res) => {
 <tr><td>Status</td><td>${st.configured ? '<span class="tag active">Connected</span>' : '<span class="tag expired">Not configured</span> &nbsp; <small>Add GOOGLE_ROUTES_API_KEY on Render. Until then, sample distances are used.</small>'}</td></tr>
 <tr><td>Calls this month</td><td>${st.used} of ${st.cap} (safety limit set by you; Google's free allowance is much higher)</td></tr>
 <tr><td>Refresh</td><td>Each road leg is refreshed every ${st.refreshDays} days. Your users' searches never call Google, so usage does not grow with traffic.</td></tr></table>
-<form method="post" action="/admin/feeds/refresh">${csrfField(req)}<button class="btn"${st.configured ? '' : ' disabled'}>Refresh all road legs now</button></form></div>
+<form method="post" action="/admin/feeds/test" style="display:inline">${csrfField(req)}<button class="btn alt"${st.configured ? '' : ' disabled'}>Test Google connection</button></form>
+<form method="post" action="/admin/feeds/refresh" style="display:inline">${csrfField(req)}<button class="btn"${st.configured ? '' : ' disabled'}>Refresh all road legs now</button></form></div>
 <div class="card"><h2>Road legs</h2><div class="scroll"><table><tr><th>Route leg</th><th>Sample km</th><th>Live km</th><th>Driving hours</th><th>Status</th><th>Updated</th><th>Note</th><th></th></tr>${trs}</table></div>
 <p><small>Flagged legs differ a lot from the sample distance (for example because of a wrong coordinate) and are not used until you accept them. Border crossings and per-km rates are still your own assumptions.</small></p></div>
 <div class="card"><h2>Other data</h2><table>
 <tr><td>Ocean freight and surcharges</td><td>Sample rate card</td></tr><tr><td>Sea transit time</td><td>Sample schedule data</td></tr>
 <tr><td>Port, border, permits, insurance</td><td>Sample rate card</td></tr><tr><td>Security risk level</td><td>Sample levels on the JMIC scale</td></tr></table></div>`));
+});
+app.post('/admin/feeds/test', requireAdmin, async (req, res) => {
+  const r = await feeds.testConnection(q);
+  flash(req, r.ok ? 'ok' : 'err', r.ok ? 'Google connection works. Test route Khor Fakkan to Riyadh: ' + r.km + ' km, about ' + r.hours.toFixed(1) + ' driving hours.' : 'Google test failed. ' + r.error);
+  res.redirect('/admin/feeds');
 });
 app.post('/admin/feeds/refresh', requireAdmin, async (req, res) => {
   const r = await feeds.refreshAll(q, { force: true });
