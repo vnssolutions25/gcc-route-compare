@@ -13,6 +13,7 @@ const pdf = require('./pdf');
 const mailer = require('./mailer');
 const emails = require('./emails');
 const feeds = require('./feeds');
+const rc = require('./ratecards');
 
 // ---------- settings (change these on Render, not in code) ----------
 const TRIAL_DAYS = parseInt(process.env.TRIAL_DAYS || '3', 10);
@@ -90,6 +91,7 @@ async function initDb() {
   )`);
   await q(`CREATE INDEX IF NOT EXISTS password_resets_hash_idx ON password_resets (token_hash)`);
   await feeds.init(q);
+  await rc.init(q);
   // first admin account, created once from settings
   const ae = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
   const ap = process.env.ADMIN_PASSWORD || '';
@@ -170,6 +172,8 @@ table{width:100%;border-collapse:collapse;font-size:14px}th{background:#0B2545;c
 .dgrid{display:grid;grid-template-columns:1.6fr 1.1fr 1.1fr;gap:18px}.dt{width:100%;border-collapse:collapse}.dt th{background:#0B2545;color:#fff;padding:6px 8px;font-size:13px;text-align:left}
 .dt td{padding:5px 8px;border-bottom:1px solid #e3eaf0;font-size:13px}.dt td.n{text-align:right}.dt .g td{background:#e3eef5;font-weight:600}.dt .s td:first-child{padding-left:22px;color:#44566a}.dt .t td{background:#c9ddec;font-weight:700}
 @media(max-width:900px){.dgrid{grid-template-columns:1fr}}
+.rc td,.rc th{padding:6px}.rc td:first-child{min-width:170px;font-weight:600}.rc input[type=number],.rc input[type=text],.rc input[type=date],.rc select{width:100%;min-width:92px;padding:6px}
+.tabs{margin:0 0 16px}.tabs a{display:inline-block;padding:8px 16px;margin-right:6px;background:#fff;border-radius:6px;color:#0B2545;text-decoration:none;box-shadow:0 1px 3px rgba(0,0,0,.08)}.tabs a.on{background:#0B2545;color:#fff}
 .form2{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:0 18px}
 `;
 function csrfToken(req) { if (!req.session.csrf) req.session.csrf = crypto.randomBytes(16).toString('hex'); return req.session.csrf; }
@@ -178,7 +182,7 @@ function page(req, title, body, opts) {
   opts = opts || {};
   const u = req.user;
   const nav = u
-    ? `<a href="/app">Dashboard</a>${u.role === 'admin' ? '<a href="/admin">Admin</a><a href="/admin/site">Site content</a><a href="/admin/emails">Emails</a><a href="/admin/feeds">Data feeds</a>' : ''}
+    ? `<a href="/app">Dashboard</a>${u.role === 'admin' ? '<a href="/admin">Admin</a><a href="/admin/site">Site content</a><a href="/admin/emails">Emails</a><a href="/admin/feeds">Data feeds</a><a href="/admin/rates">Rates &amp; risk</a>' : ''}
        <form method="post" action="/logout" style="display:inline">${csrfField(req)}<button>Sign out</button></form>`
     : `<a href="/login">Sign in</a><a href="/signup">Create account</a>`;
   const warn = (u && u.role === 'admin' && process.env.ADMIN_RESET_PASSWORD) ? '<div class="msg err"><b>Security warning:</b> the setting ADMIN_RESET_PASSWORD is still on Render. Delete it now, otherwise your admin password is reset at every restart.</div>' : '';
@@ -188,7 +192,7 @@ function page(req, title, body, opts) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${esc(title)} | GCC Route Compare</title><style>${CSS}${opts.css || ''}</style></head><body>
 <header><a class="brand" href="/" style="margin-left:0">VnS Solutions <span>|</span> GCC Route Compare</a><nav>${nav}</nav></header>
-${content}</body></html>`;
+${content}${u && u.role === 'admin' ? '<script src="/static/admin.js"></script>' : ''}</body></html>`;
 }
 const flash = (req, type, text) => { req.session.flash = { type, text }; };
 
@@ -265,7 +269,8 @@ app.get('/', async (req, res, next) => {
     const counters = (await counterValues(S)).filter(c => c.value > 0 && c.value >= (isNaN(c.thr) ? 1e9 : c.thr));
     const testimonials = (await q('SELECT * FROM testimonials WHERE visible=true ORDER BY id DESC LIMIT 6')).rows;
     const creds = S.cred_lines.split('\n').map(x => x.trim()).filter(Boolean).slice(0, 6);
-    res.send(page(req, 'Home', landing.landingBody({ loggedIn: !!req.user, counters, credTitle: S.cred_title, creds, testimonials, contact: CONTACT_EMAIL, trialDays: TRIAL_DAYS }), { wide: true, css: landing.CSS }));
+    const cfgH = await rc.getConfig(q);
+    res.send(page(req, 'Home', landing.landingBody({ portRisk: rc.portRisk(cfgH), loggedIn: !!req.user, counters, credTitle: S.cred_title, creds, testimonials, contact: CONTACT_EMAIL, trialDays: TRIAL_DAYS }), { wide: true, css: landing.CSS }));
   } catch (e) { next(e); }
 });
 
@@ -500,6 +505,9 @@ const usd = n => '$' + Math.round(n).toLocaleString('en-US');
 const dayTxt = n => (Math.round(n * 2) / 2) + (n === 1 ? ' day' : ' days');
 const opt = (obj, sel, labelFn) => Object.keys(obj).map(k => `<option value="${esc(k)}"${k === sel ? ' selected' : ''}>${esc(labelFn ? labelFn(obj[k], k) : obj[k].name)}</option>`).join('');
 
+app.get('/static/admin.js', (req, res) => {
+  res.type('application/javascript').send(`document.addEventListener('submit',function(e){var m=e.target.getAttribute&&e.target.getAttribute('data-confirm');if(m&&!window.confirm(m))e.preventDefault();});`);
+});
 app.get('/static/shipment.js', (req, res) => {
   res.type('application/javascript').send(`(function(){var s=document.getElementById('size');if(!s)return;
 var c=document.getElementById('cbmRow'),n=document.getElementById('qtyRow');
@@ -523,7 +531,7 @@ ${(errors || []).map(e => `<div class="msg err">${esc(e)}</div>`).join('')}
 <div><label>Estimated cargo value (USD)</label><input name="value" type="number" min="1000" max="50000000" step="any" required value="${esc(v.value)}"></div>
 <div><label>Cargo description (optional)</label><input name="description" maxlength="120" value="${esc(v.description)}"></div>
 </div><button class="btn">Compare routes</button></form></div>
-<p><small>Results use ${esc(DATA.label.toLowerCase())}. Daily limit: ${MAX_QUERIES_PER_DAY} comparisons per user.</small></p>
+<p><small>Results are indicative estimates, not quotes. Daily limit: ${MAX_QUERIES_PER_DAY} comparisons per user.</small></p>
 <script src="/static/shipment.js"></script>`);
 }
 
@@ -572,8 +580,8 @@ ${r.corridors.map(k => `<tr><td>${esc(k.name)} <small>${k.days} days at sea</sma
   return `<div class="dgrid"><div>${cost}</div><div>${time}</div><div>${risk}</div></div>`;
 }
 
-function resultsPage(req, row, live) {
-  const p = row.params, out = engine.compute(p, live);
+function resultsPage(req, row, live, cfg) {
+  const p = row.params, out = engine.compute(p, live, cfg), notes = rc.describe(cfg);
   const find = id => out.routes.find(r => r.id === id);
   const sum = (title, r, val) => `<div class="card pick"><small>${title}</small><br><b>${esc(r.name)}</b><br>${val}</div>`;
   const trs = out.routes.map(r => `<tr${r.baseline ? ' class="base"' : ''}>
@@ -584,7 +592,7 @@ function resultsPage(req, row, live) {
 <tr class="drow" id="d-${esc(r.id)}" hidden><td colspan="5">${detailHtml(r)}</td></tr>`).join('');
   const profile = `${esc(DATA.origins[p.origin].name)} to ${esc(DATA.destinations[p.dest].name)} &middot; ${esc(engine.SIZES[p.size])}${p.size === 'lcl' ? ' (' + esc(p.cbm) + ' CBM)' : p.qty > 1 ? ' x ' + esc(p.qty) : ''} &middot; ${p.cargo === 'hazardous' ? 'Hazardous' : 'General'}, ${p.temp === 'reefer' ? 'reefer' : 'dry'} &middot; cargo value ${esc(usd(p.value))}${p.description ? ' &middot; ' + esc(p.description) : ''}`;
   return page(req, 'Route comparison', `<h1>Route comparison</h1>
-<div class="card"><p>${profile}</p><p><small>Calculated ${esc(fmt(new Date()))}. ${esc(DATA.label)} (data as of ${esc(DATA.asOf)}). Costs and lead times are indicative.<br>Road distance and driving time: ${out.liveInfo.legs ? 'live from Google Routes for ' + out.liveInfo.legs + ' of ' + out.liveInfo.total + ' routes (updated ' + esc(fmtDay(out.liveInfo.fetchedAt)) + ')' : 'sample values'}.</small></p>
+<div class="card"><p>${profile}</p><p><small>Calculated ${esc(fmt(new Date()))}. ${esc(notes.rates)}. ${esc(notes.risk)}. Costs and lead times are indicative, not a quote.<br>Road distance and driving time: ${out.liveInfo.legs ? 'live from Google Routes for ' + out.liveInfo.legs + ' of ' + out.liveInfo.total + ' routes (updated ' + esc(fmtDay(out.liveInfo.fetchedAt)) + ')' : 'sample values'}.</small></p>
 <a class="btn" href="/app/queries/${row.id}/pdf">Download PDF report</a> <a class="btn alt" href="/app/shipment">New comparison</a> <a class="btn alt" href="/app/queries">My past queries</a></div>
 <div class="row3">${sum('Lowest risk', find(out.safest), usd(find(out.safest).total) + ' &middot; ' + dayTxt(find(out.safest).totalDays))}
 ${sum('Lowest cost', find(out.cheapest), usd(find(out.cheapest).total) + ' &middot; risk: ' + esc(find(out.cheapest).levelName))}
@@ -593,7 +601,7 @@ ${sum('Fastest', find(out.fastest), dayTxt(find(out.fastest).totalDays) + ' &mid
 <p><button type="button" class="btn alt sm" data-all="1">Expand all details</button></p>
 <div class="scroll"><table class="rt"><tr><th>Route</th><th>Risk</th><th>Total cost (USD)</th><th>Lead time</th><th></th></tr>${trs}</table></div></div>
 <div class="card"><h2>Notes</h2>${out.warnings.map(w => `<div class="warn">${esc(w)}</div>`).join('')}
-<p><small>Risk levels follow the JMIC scale (Low, Moderate, Substantial, Severe, Critical) and are sample values in this pilot. The baseline route passes through the Strait of Hormuz and is shown for comparison.</small></p></div>
+<p><small>Risk levels follow the JMIC scale (Low, Moderate, Substantial, Severe, Critical)${notes.riskEdited ? ' and are set by VnS Solutions' : ' and are sample values in this pilot'}. The baseline route passes through the Strait of Hormuz and is shown for comparison.</small></p></div>
 <script src="/static/results.js"></script>`);
 }
 
@@ -617,13 +625,14 @@ async function loadQueryFor(req, res) {
 
 app.get('/app/queries/:id', requireAccess, async (req, res) => {
   const row = await loadQueryFor(req, res); if (!row) return;
-  res.send(resultsPage(req, row, await feeds.getRoad(q)));
+  res.send(resultsPage(req, row, await feeds.getRoad(q), await rc.getConfig(q)));
 });
 
 app.get('/app/queries/:id/pdf', requireAccess, async (req, res) => {
   const row = await loadQueryFor(req, res); if (!row) return;
   const owner = (await q('SELECT name, job_title, company, email FROM users WHERE id=$1', [row.user_id])).rows[0];
-  pdf.build(res, { row, user: owner, out: engine.compute(row.params, await feeds.getRoad(q)), DATA, SIZES: engine.SIZES, filename: 'GCC-route-comparison-' + row.id + '.pdf' });
+  const cfgP = await rc.getConfig(q);
+  pdf.build(res, { row, user: owner, out: engine.compute(row.params, await feeds.getRoad(q), cfgP), notes: rc.describe(cfgP), DATA, SIZES: engine.SIZES, filename: 'GCC-route-comparison-' + row.id + '.pdf' });
 });
 
 // ---------- admin ----------
@@ -831,8 +840,8 @@ app.get('/admin/feeds', requireAdmin, async (req, res) => {
 <div class="card"><h2>Road legs</h2><div class="scroll"><table><tr><th>Route leg</th><th>Sample km</th><th>Live km</th><th>Driving hours</th><th>Status</th><th>Updated</th><th>Note</th><th></th></tr>${trs}</table></div>
 <p><small>Flagged legs differ a lot from the sample distance (for example because of a wrong coordinate) and are not used until you accept them. Border crossings and per-km rates are still your own assumptions.</small></p></div>
 <div class="card"><h2>Other data</h2><table>
-<tr><td>Ocean freight and surcharges</td><td>Sample rate card</td></tr><tr><td>Sea transit time</td><td>Sample schedule data</td></tr>
-<tr><td>Port, border, permits, insurance</td><td>Sample rate card</td></tr><tr><td>Security risk level</td><td>Sample levels on the JMIC scale</td></tr></table></div>`));
+<tr><td>Ocean freight, sea transit, port, border, permits, insurance</td><td>Your rate card (edit under Rates &amp; risk)</td></tr>
+<tr><td>Security risk level</td><td>Levels you set under Rates &amp; risk</td></tr></table></div>`));
 });
 app.post('/admin/feeds/test', requireAdmin, async (req, res) => {
   const r = await feeds.testConnection(q);
@@ -849,6 +858,47 @@ app.post('/admin/feeds/accept', requireAdmin, async (req, res) => {
   const d = String(req.body.dest || ''), p = String(req.body.port || '');
   if (DATA.inland[d] && DATA.inland[d][p]) await feeds.setAccepted(q, d, p, req.body.value === '1');
   res.redirect('/admin/feeds');
+});
+
+// ---------- admin: rate cards and risk levels ----------
+const rcHelpers = req => ({ csrf: () => csrfField(req) });
+const tabs = (on) => `<div class="tabs"><a href="/admin/rates"${on === 'rates' ? ' class="on"' : ''}>Rate card</a><a href="/admin/risk"${on === 'risk' ? ' class="on"' : ''}>Risk levels</a><a href="/admin/rates/history"${on === 'history' ? ' class="on"' : ''}>Change history</a></div>`;
+async function ratesPage(req, res, which, errors, posted) {
+  const cfg = await rc.getConfig(q), notes = rc.describe(cfg);
+  const secs = rc.sections(cfg).filter(s => s.page === which);
+  const errHtml = (errors || []).length ? `<div class="msg err"><b>Nothing was saved.</b> Please fix:<br>${errors.slice(0, 8).map(e => esc(e)).join('<br>')}</div>` : '';
+  const info = which === 'rates'
+    ? `<div class="card"><p><b>${esc(notes.rates)}</b></p><p><small>Users see this line on every result and PDF. All amounts are in USD. Changes apply to new and reopened comparisons immediately.</small></p>
+<form method="post" action="/admin/rates/reset-all" style="display:inline" data-confirm="Restore ALL sample values, for both rates and risk levels? Everything you edited will be replaced.">${csrfField(req)}<button class="btn warn sm">Restore ALL sample values (rates and risk)</button></form></div>`
+    : `<div class="card"><p><b>${esc(notes.risk)}</b></p><p><small>Check the latest JMIC advisory (published on the UKMTO website) and set each corridor. Routes are re-ranked at once. Ports currently shown on the home page diagram follow these levels.</small></p></div>`;
+  const body = secs.map(s => rc.renderSection(s, cfg, rcHelpers(req), posted && posted.id === s.id ? posted.body : null)).join('');
+  const preview = which === 'risk' ? `<div class="card"><h2>Resulting port risk</h2><table>${Object.entries(rc.portRisk(cfg)).map(([p, l]) => `<tr><td>${esc(cfg.ports[p].name)}</td><td><span class="risk r${l}">${esc(DATA.levels[l])}</span></td></tr>`).join('')}</table></div>` : '';
+  res.send(page(req, which === 'rates' ? 'Rate card' : 'Risk levels', `<h1>Rates &amp; risk</h1>${tabs(which)}${errHtml}${info}${body}${preview}`));
+}
+app.get('/admin/rates', requireAdmin, (req, res) => ratesPage(req, res, 'rates'));
+app.get('/admin/risk', requireAdmin, (req, res) => ratesPage(req, res, 'risk'));
+app.get('/admin/rates/history', requireAdmin, async (req, res) => {
+  const rows = (await q('SELECT * FROM config_history ORDER BY id DESC LIMIT 100')).rows;
+  const trs = rows.map(r => `<tr><td>${esc(fmt(r.created_at))}</td><td>${esc(r.user_email || '')}</td><td>${esc(r.section)}<br><small>${esc(r.action === 'save' ? 'Saved' : r.action === 'reset' ? 'Restored sample values' : 'Restored everything')}</small></td>
+<td>${(r.changes || []).map(c => esc(c.label) + (c.old !== '' || c.new !== '' ? ': <b>' + esc(c.old) + '</b> &rarr; <b>' + esc(c.new) + '</b>' : '')).join('<br>')}</td></tr>`).join('');
+  res.send(page(req, 'Change history', `<h1>Rates &amp; risk</h1>${tabs('history')}<div class="card"><h2>Change history</h2><table><tr><th>When</th><th>Who</th><th>Section</th><th>What changed</th></tr>${trs || '<tr><td colspan="4">No changes yet.</td></tr>'}</table></div>`));
+});
+app.post('/admin/rates/reset-all', requireAdmin, async (req, res) => {
+  await rc.resetAll(q, req.user.email); flash(req, 'ok', 'All values restored to the built-in sample values.'); res.redirect('/admin/rates');
+});
+app.post('/admin/rates/:section', requireAdmin, async (req, res) => {
+  const cfg = await rc.getConfig(q), sec = rc.find(cfg, req.params.section);
+  if (!sec) return res.status(404).send('Not found');
+  const r = rc.parse(sec, cfg, req.body);
+  if (r.errors.length) return ratesPage(req, res, sec.page, r.errors, { id: sec.id, body: req.body });
+  if (!r.changes.length) { flash(req, 'ok', 'No changes to save.'); return res.redirect('/admin/' + sec.page); }
+  await rc.saveChanges(q, sec, req.user.email, r.changes, r.patch);
+  flash(req, 'ok', 'Saved ' + r.changes.length + ' change' + (r.changes.length === 1 ? '' : 's') + ' in "' + sec.title + '".'); res.redirect('/admin/' + sec.page + '#' + sec.id);
+});
+app.post('/admin/rates/:section/reset', requireAdmin, async (req, res) => {
+  const cfg = await rc.getConfig(q), sec = rc.find(cfg, req.params.section);
+  if (!sec) return res.status(404).send('Not found');
+  await rc.resetSection(q, sec, req.user.email); flash(req, 'ok', 'Restored the sample values for "' + sec.title + '".'); res.redirect('/admin/' + sec.page + '#' + sec.id);
 });
 
 // ---------- admin: email status and log ----------

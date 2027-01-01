@@ -38,9 +38,10 @@ const CSS = `
 @media(max-width:820px){.hero .in{grid-template-columns:1fr}.hero h1{font-size:30px}}
 `;
 
-const nodeColor = { 2: '#8AB17D', 3: '#E8A33D' };
-function diagram() {
-  const ports = [['Khor Fakkan', 3], ['Sohar', 2], ['Salalah', 2], ['Jeddah', 3], ['Aqaba', 3]];
+const nodeColor = { 1: '#2A9D8F', 2: '#8AB17D', 3: '#E8A33D', 4: '#D9622B', 5: '#8B1E1E' };
+function diagram(pr) {
+  pr = pr || {};
+  const ports = [['Khor Fakkan', pr.khorfakkan || 3], ['Sohar', pr.sohar || 2], ['Salalah', pr.salalah || 2], ['Jeddah', pr.jeddah || 3], ['Aqaba', pr.aqaba || 3]];
   let s = `<svg viewBox="0 0 600 380" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Diagram: sea routes from Nhava Sheva to alternative ports, then road to Riyadh, Kuwait and Doha, avoiding the Strait of Hormuz">
 <rect x="14" y="170" width="120" height="50" rx="10" fill="#0B6E99"/><text x="74" y="192" text-anchor="middle" fill="#fff" font-size="14" font-weight="700" font-family="Segoe UI,Calibri,Arial">Nhava Sheva</text><text x="74" y="209" text-anchor="middle" fill="#cfe6f2" font-size="12" font-family="Segoe UI,Calibri,Arial">India</text>
 <rect x="446" y="60" width="140" height="280" rx="14" fill="#EEF3F8"/><text x="516" y="92" text-anchor="middle" fill="#0B2545" font-size="14" font-weight="700" font-family="Segoe UI,Calibri,Arial">GCC destinations</text>
@@ -52,13 +53,13 @@ function diagram() {
   ports.forEach((p, i) => {
     const y = 96 + i * 54;
     s += `<path d="M134 195 C190 195, 190 ${y + 18}, 250 ${y + 18}" fill="none" stroke="#5FB4DA" stroke-width="3"/>
-<rect x="250" y="${y}" width="120" height="36" rx="8" fill="#fff"/><circle cx="268" cy="${y + 18}" r="7" fill="${nodeColor[p[1]]}"/><text x="282" y="${y + 23}" fill="#0B2545" font-size="14" font-weight="600" font-family="Segoe UI,Calibri,Arial">${p[0]}</text>
+<rect x="250" y="${y}" width="120" height="36" rx="8" fill="#fff"/><circle cx="268" cy="${y + 18}" r="7" fill="${nodeColor[p[1]] || '#E8A33D'}"/><text x="282" y="${y + 23}" fill="#0B2545" font-size="14" font-weight="600" font-family="Segoe UI,Calibri,Arial">${p[0]}</text>
 <path d="M370 ${y + 18} L446 ${y + 18}" stroke="#E8A33D" stroke-width="3" stroke-dasharray="2 5" stroke-linecap="round"/>`;
   });
   s += `<g font-family="Segoe UI,Calibri,Arial" font-size="12" fill="#c9d8e6"><line x1="20" y1="352" x2="48" y2="352" stroke="#5FB4DA" stroke-width="3"/><text x="54" y="356">Sea</text>
 <line x1="100" y1="352" x2="128" y2="352" stroke="#E8A33D" stroke-width="3" stroke-dasharray="2 5" stroke-linecap="round"/><text x="134" y="356">Road</text>
 <line x1="190" y1="352" x2="218" y2="352" stroke="#D9622B" stroke-width="3" stroke-dasharray="7 6"/><text x="224" y="356">Via Hormuz (baseline)</text>
-<circle cx="380" cy="352" r="6" fill="#8AB17D"/><text x="391" y="356">Lower risk</text><circle cx="470" cy="352" r="6" fill="#E8A33D"/><text x="481" y="356">Higher risk</text></g></svg>`;
+<circle cx="380" cy="352" r="6" fill="#8AB17D"/><text x="391" y="356">Lower risk</text><circle cx="470" cy="352" r="6" fill="#D9622B"/><text x="481" y="356">Higher risk</text></g></svg>`;
   return s;
 }
 
@@ -78,7 +79,7 @@ function landingBody(d) {
 <h1>Choose the safest, fastest and most economical route to the GCC when Hormuz is disrupted</h1>
 <p>Compare cost, lead time and security risk for alternative import routes from Asia to Riyadh, Kuwait and Doha, side by side, in minutes.</p>
 ${cta}<small>Full access for ${d.trialDays} days. Then continue with a subscription.</small></div>
-<div class="diagram">${diagram()}</div></div></section>
+<div class="diagram">${diagram(d.portRisk)}</div></div></section>
 
 <section class="alt"><div class="in"><h2>Disrupted routes make every consignment a new decision</h2>
 <p class="lead">When the usual Gulf ports are at risk, costs, timelines and security exposure change by route, shipment size and cargo type.</p>

@@ -1,6 +1,6 @@
 // Route comparison engine (runs only on the server)
-const D = require('./sample-data');
-const R = D.rates;
+const DEFAULT = require('./sample-data');
+const D0 = DEFAULT;
 
 const SIZES = {
   fcl20: 'FCL 20 ft container', fcl40: 'FCL 40 ft container', fcl40hc: 'FCL 40 ft high cube',
@@ -17,8 +17,8 @@ function validate(b) {
     qty: parseInt(b.qty, 10) || 1, cbm: parseFloat(b.cbm) || 0,
     description: String(b.description || '').trim().slice(0, 120)
   };
-  if (!D.origins[inp.origin]) errors.push('Please choose an origin port.');
-  if (!D.destinations[inp.dest]) errors.push('Please choose a destination.');
+  if (!D0.origins[inp.origin]) errors.push('Please choose an origin port.');
+  if (!D0.destinations[inp.dest]) errors.push('Please choose a destination.');
   if (!SIZES[inp.size]) errors.push('Please choose a shipment size.');
   if (!(inp.value >= 1000 && inp.value <= 50000000)) errors.push('Cargo value must be between USD 1,000 and 50,000,000.');
   if (inp.size === 'lcl') {
@@ -29,33 +29,35 @@ function validate(b) {
   return { errors, input: inp };
 }
 
-function multipliers(inp) {
-  const m = { ocean: 1, port: 1, inland: 1, border: 1 };
-  if (inp.temp === 'reefer') { m.ocean *= 1.6; m.port *= 1.3; m.inland *= 1.5; }
-  if (inp.cargo === 'hazardous') { m.ocean *= 1.3; m.port *= 1.25; m.inland *= 1.35; m.border *= 1.5; }
-  if (inp.size === 'oog') { m.ocean *= 1.8; m.port *= 1.8; m.inland *= 2.2; m.border *= 2; }
+function multipliers(inp, R) {
+  const m = { ocean: 1, port: 1, inland: 1, border: 1 }, X = R.multipliers;
+  const apply = o => { Object.keys(o).forEach(k => { m[k] *= o[k]; }); };
+  if (inp.temp === 'reefer') apply(X.reefer);
+  if (inp.cargo === 'hazardous') apply(X.hazardous);
+  if (inp.size === 'oog') apply(X.oog);
   return m;
 }
 
-function roadDays(hours, crossings) {
+function roadDays(hours, crossings, R) {
   const T = R.inlandTime;
   return Math.max(T.minDays, Math.round((hours * T.truckFactor / T.hoursPerDay + crossings * T.borderWaitDays + T.bufferDays) * 2) / 2);
 }
 
 // live (optional): { road: { 'dest:port': { km, hours, fetchedAt } } } from the live feeds
-function compute(inp, live) {
+function compute(inp, live, cfg) {
+  const D = cfg || DEFAULT, R = D.rates;
   const isLcl = inp.size === 'lcl', k = inp.size === 'fcl20' || isLcl ? 'c20' : 'c40';
-  const hc = inp.size === 'fcl40hc' ? 1.05 : 1;
-  const share = isLcl ? Math.max(inp.cbm, 2) / 28 : 1;        // share of a 20 ft container used
-  const lclF = isLcl ? share * 1.35 : 1;                       // LCL premium
-  const qty = isLcl ? 1 : inp.qty, m = multipliers(inp), haz = inp.cargo === 'hazardous';
+  const hc = inp.size === 'fcl40hc' ? R.hcFactor : 1;
+  const share = isLcl ? Math.max(inp.cbm, 2) / R.lcl.basisCbm : 1;        // share of a 20 ft container used
+  const lclF = isLcl ? share * R.lcl.premium : 1;                       // LCL premium
+  const qty = isLcl ? 1 : inp.qty, m = multipliers(inp, R), haz = inp.cargo === 'hazardous';
   const legs = D.inland[inp.dest] || {};
   const routes = [];
 
   Object.keys(legs).forEach(pid => {
     const p = D.ports[pid], leg = legs[pid];
     const lv = live && live.road && live.road[inp.dest + ':' + pid];
-    const km = lv ? lv.km : leg.km, inlandDays = lv ? roadDays(lv.hours, leg.crossings) : leg.days;
+    const km = lv ? lv.km : leg.km, inlandDays = lv ? roadDays(lv.hours, leg.crossings, R) : leg.days;
     const corr = p.exposure.map(e => ({ name: D.corridors[e.c].name, level: D.corridors[e.c].level, days: e.days }));
     const seaLevel = Math.max.apply(null, corr.map(c => c.level));
     const level = Math.max(seaLevel, leg.roadRisk || 1);
@@ -65,13 +67,13 @@ function compute(inp, live) {
     const surcharge = oceanBase * R.surchargePct[seaLevel];
     const originC = R.origin[k] * lclF * m.port * qty;
     const destPort = p.port[k] * hc * lclF * m.port * qty;
-    const clearance = (R.clearance + 40 * (qty - 1)) * (isLcl ? 0.6 : 1) * (haz ? 1.5 : 1);
+    const clearance = (R.clearance + R.clearanceExtraPerContainer * (qty - 1)) * (isLcl ? 0.6 : 1) * (haz ? 1.5 : 1);
     const inlandRaw = km * R.roadPerKm[k] * m.inland * (isLcl ? Math.min(1, share) * 1.4 : 1);
     const inland = Math.max(R.minInland, inlandRaw) * qty;
     const border = leg.crossings * R.borderPerCrossing * m.border * (isLcl ? Math.max(0.3, Math.min(1, share)) : 1) * qty;
 
     const subtotal = oceanBase + surcharge + originC + destPort + clearance + inland + border;
-    const insRate = R.insuranceBase + R.warRiskPct[level] + (haz ? 0.0005 : 0) + (inp.temp === 'reefer' ? 0.0005 : 0);
+    const insRate = R.insuranceBase + R.warRiskPct[level] + (haz ? R.insuranceAddOn.hazardous : 0) + (inp.temp === 'reefer' ? R.insuranceAddOn.reefer : 0);
     const insurance = inp.value * insRate;
     const contingency = subtotal * (R.contingencyBase + R.contingencyPerLevel * (level - 1));
 

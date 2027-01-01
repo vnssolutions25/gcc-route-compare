@@ -83,3 +83,17 @@ Object.keys(PORT_LL).forEach(k => { module.exports.ports[k].latlng = PORT_LL[k];
 Object.keys(DEST_LL).forEach(k => { module.exports.destinations[k].latlng = DEST_LL[k]; });
 // How road time is worked out when live driving time is available
 module.exports.rates.inlandTime = { truckFactor: 1.2, hoursPerDay: 11, borderWaitDays: 0.75, bufferDays: 0.5, minDays: 1 };
+
+// Further settings that used to be fixed inside the calculation
+Object.assign(module.exports.rates, {
+  hcFactor: 1.05,                                   // 40 ft high cube price factor
+  clearanceExtraPerContainer: 40,
+  lcl: { premium: 1.35, basisCbm: 28 },             // LCL price premium; CBM treated as one 20 ft container
+  insuranceAddOn: { hazardous: 0.0005, reefer: 0.0005 },
+  multipliers: {
+    reefer: { ocean: 1.6, port: 1.3, inland: 1.5 },
+    hazardous: { ocean: 1.3, port: 1.25, inland: 1.35, border: 1.5 },
+    oog: { ocean: 1.8, port: 1.8, inland: 2.2, border: 2 }
+  }
+});
+module.exports.meta = { rates: { updatedAt: null, source: '' }, risk: { updatedAt: null, source: '' } };

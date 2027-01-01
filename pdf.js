@@ -7,6 +7,7 @@ const L = 36, W = 770; // left margin, usable width (A4 landscape)
 
 function build(res, ctx) {
   const { row, user, out, DATA, SIZES, filename } = ctx;
+  const NT = ctx.notes || { rates: DATA.label, risk: 'Risk levels: sample values', ratesEdited: false, riskEdited: false };
   const p = row.params;
   const usd = n => 'USD ' + Math.round(n).toLocaleString('en-US');
   const num = n => Math.round(n).toLocaleString('en-US');
@@ -59,7 +60,7 @@ function build(res, ctx) {
     (p.size === 'lcl' ? ' (' + p.cbm + ' CBM)' : p.qty > 1 ? ' x ' + p.qty : '') + '  |  ' + (p.cargo === 'hazardous' ? 'Hazardous' : 'General') + ', ' + (p.temp === 'reefer' ? 'reefer' : 'dry') +
     '  |  Cargo value ' + usd(p.value) + (p.description ? '  |  ' + p.description : '');
   doc.fillColor(INK).font('Helvetica').fontSize(10).text(profile, L, y, { width: W }); y = doc.y + 3;
-  doc.fillColor(GREY).fontSize(8.5).text('Calculated ' + new Date().toISOString().slice(0, 16).replace('T', ' ') + ' UTC.  ' + DATA.label + ' (data as of ' + DATA.asOf + '). Costs and lead times are indicative.', L, y, { width: W }); y = doc.y + 12;
+  doc.fillColor(GREY).fontSize(8.5).text('Calculated ' + new Date().toISOString().slice(0, 16).replace('T', ' ') + ' UTC.  ' + NT.rates + '. ' + NT.risk + '. Costs and lead times are indicative.', L, y, { width: W }); y = doc.y + 12;
 
   // highlight boxes
   const find = id => out.routes.find(r => r.id === id);
@@ -78,7 +79,7 @@ function build(res, ctx) {
   const srows = out.routes.map(r => ({ cells: [{ t: r.name, bold: true }, { t: r.levelName, chip: r.level }, { t: num(r.total), align: 'right' }, days(r.totalDays), { t: r.baseline ? 'Reference route via Hormuz' : r.tags.join(', '), indent: 12 }] }));
   y = table(L, y, scols, ['Route', 'Risk', 'Total cost (USD)', 'Lead time', 'Notes'], srows, { rh: 19, fs: 9, hfs: 8.5 });
   y += 14;
-  doc.fillColor(GREY).font('Helvetica').fontSize(8.5).text('Risk levels follow the JMIC scale (Low, Moderate, Substantial, Severe, Critical). In this pilot they are sample values. Detailed breakdowns follow on the next pages.', L, y, { width: W });
+  doc.fillColor(GREY).font('Helvetica').fontSize(8.5).text('Risk levels follow the JMIC scale (Low, Moderate, Substantial, Severe, Critical). ' + (NT.riskEdited ? 'Levels were set by VnS Solutions.' : 'In this pilot they are sample values.') + ' Detailed breakdowns follow on the next pages.', L, y, { width: W });
 
   // ---------- detailed pages ----------
   doc.addPage(); y = TOP;
@@ -120,16 +121,16 @@ function build(res, ctx) {
   doc.addPage(); y = TOP;
   doc.fillColor(NAVY).font('Helvetica-Bold').fontSize(16).text('Data sources and assumptions', L, y); y += 26;
   const src = [
-    ['Ocean freight and surcharges', 'Pilot rate card (sample, illustrative)', 'Live freight rate feeds planned; surcharges scale with the sea risk level'],
-    ['Sea transit time', 'Pilot schedule data (sample)', 'Live sailing schedule feeds planned'],
-    ['Port and clearance fees', 'Pilot rate card (sample)', 'Origin handling, destination port charges and customs clearance'],
+    ['Ocean freight and surcharges', NT.ratesEdited ? NT.rates : 'Pilot rate card (sample, illustrative)', 'Live freight rate feeds planned; surcharges scale with the sea risk level'],
+    ['Sea transit time', NT.ratesEdited ? 'VnS Solutions rate card (typical transit times)' : 'Pilot schedule data (sample)', 'Live sailing schedule feeds planned'],
+    ['Port and clearance fees', NT.ratesEdited ? 'VnS Solutions rate card' : 'Pilot rate card (sample)', 'Origin handling, destination port charges and customs clearance'],
     out.liveInfo && out.liveInfo.legs > 0
       ? ['Inland distance and driving time', 'Google Routes API (live), updated ' + String(out.liveInfo.fetchedAt).slice(0, 10) + ' for ' + out.liveInfo.legs + ' of ' + out.liveInfo.total + ' routes', 'Truck time = driving time x 1.2, 11 driving hours a day, plus border waits (sample assumptions)']
       : ['Inland distance and driving time', 'Distance x per-km rate (sample); border waits assumed', 'Live road routing feed planned'],
     ['Inland haul cost', 'Distance x per-km trucking rate (sample rate card)', 'Per-km rates are pilot assumptions, not live quotes'],
     ['Border and permits', 'Per-crossing allowance (sample)', 'Varies by cargo type; hazardous and out-of-gauge loads attract higher fees'],
     ['Insurance and contingency', 'Percentage of cargo value and of freight (sample)', 'War-risk premium and contingency rise with the route risk level'],
-    ['Security risk level', 'Sample levels on the JMIC scale', 'Live scoring from JMIC advisories planned']
+    ['Security risk level', NT.riskEdited ? NT.risk : 'Sample levels on the JMIC scale', 'Levels follow the JMIC scale; automatic scoring from advisories is planned']
   ];
   y = table(L, y, [{ w: 190 }, { w: 270 }, { w: 310 }], ['Element', 'Source in this pilot', 'Notes'], src.map(s => ({ cells: s })), { rh: 20, fs: 8.5, hfs: 8.5 });
   y += 8;
@@ -155,7 +156,7 @@ function build(res, ctx) {
     doc.fillColor('#C9D8E6').font('Helvetica').fontSize(8.5).text('Route comparison report', pg.width - L - 200, 12, { width: 200, align: 'right', lineBreak: false });
     doc.fillColor(GREY).font('Helvetica').fontSize(7.5).text(prepared, L, pg.height - 30, { width: 640, lineBreak: false, ellipsis: true });
     doc.text('Page ' + (i - range.start + 1) + ' of ' + range.count, pg.width - L - 100, pg.height - 30, { width: 100, align: 'right', lineBreak: false });
-    doc.text('Indicative sample-data estimate, not a quote. Confidential to the named recipient.', L, pg.height - 20, { width: 640, lineBreak: false });
+    doc.text('Indicative estimate, not a quote. Confidential to the named recipient.', L, pg.height - 20, { width: 640, lineBreak: false });
     pg.margins.bottom = ob; pg.margins.top = ot;
   }
   doc.end();
