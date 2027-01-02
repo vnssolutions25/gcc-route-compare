@@ -14,6 +14,7 @@ const mailer = require('./mailer');
 const emails = require('./emails');
 const feeds = require('./feeds');
 const rc = require('./ratecards');
+const dash = require('./dashboard');
 
 // ---------- settings (change these on Render, not in code) ----------
 const TRIAL_DAYS = parseInt(process.env.TRIAL_DAYS || '3', 10);
@@ -34,6 +35,8 @@ const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: process.env.PGSSL === 'off' ? false : { rejectUnauthorized: false }
 });
+// A dropped database connection must never crash the app
+pool.on('error', e => console.error('Database connection problem:', e.message));
 const q = (text, params) => pool.query(text, params);
 
 // ---------- database tables ----------
@@ -146,6 +149,7 @@ const CSS = `
 *{box-sizing:border-box}body{margin:0;font-family:Segoe UI,Calibri,Arial,sans-serif;color:#1B2A3A;background:#EEF3F8}
 header{background:#0B2545;color:#fff;padding:14px 24px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}
 header a,header button{color:#fff;text-decoration:none;margin-left:16px;background:none;border:0;font:inherit;cursor:pointer}
+header nav{display:flex;align-items:center;flex-wrap:wrap;row-gap:6px}header nav a:hover,header nav button:hover{color:#E8A33D}header{position:sticky;top:0;z-index:20;box-shadow:0 2px 8px rgba(0,0,0,.18)}
 .brand{font-weight:700;letter-spacing:.5px}.brand span{color:#E8A33D}
 main{max-width:1100px;margin:24px auto;padding:0 16px}
 .card{background:#fff;border-radius:10px;padding:20px;margin-bottom:18px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
@@ -352,18 +356,37 @@ app.post('/login', async (req, res) => {
 app.post('/logout', (req, res) => req.session.destroy(() => { res.clearCookie('vns.sid'); res.redirect('/'); }));
 
 // ---------- signed-in pages ----------
-app.get('/app', requireLogin, (req, res) => {
-  const u = req.user, st = accessState(u);
-  const msgs = {
-    pending: 'Your account is awaiting approval. You will get access to a ' + TRIAL_DAYS + '-day trial once approved.',
-    expired: 'Your access has ended. To continue, please contact us at ' + CONTACT_EMAIL + ' to arrange a subscription.',
-    suspended: 'Your account is suspended. Please contact ' + CONTACT_EMAIL + '.'
-  };
-  const body = st.ok
-    ? `<p>Full access is active.</p><a class="btn" href="/app/shipment">Compare routes</a> <a class="btn alt" href="/app/queries">My past queries (${HISTORY_DAYS} days)</a>`
-    : `<p>${esc(msgs[st.key] || '')}</p>`;
-  res.send(page(req, 'Dashboard', `<div class="card"><h1>Welcome, ${esc(u.name)}</h1><p><small><a href="/app/password">Change password</a></small></p>
-<p>Status: <span class="tag ${esc(st.key)}">${esc(st.label)}</span>${u.access_end && st.ok && u.role !== 'admin' ? ' &nbsp; <small>Access until ' + esc(fmt(u.access_end)) + '</small>' : ''}</p>${body}</div>`));
+app.get('/app', requireLogin, async (req, res, next) => {
+  try {
+    const u = req.user, st = accessState(u), admin = u.role === 'admin';
+    const [c15, c24, recent, grant, cfg, road] = await Promise.all([
+      q('SELECT count(*)::int AS n FROM queries WHERE user_id=$1', [u.id]),
+      q(`SELECT count(*)::int AS n FROM queries WHERE user_id=$1 AND created_at > now() - interval '24 hours'`, [u.id]),
+      st.ok ? q('SELECT id, params, created_at FROM queries WHERE user_id=$1 ORDER BY id DESC LIMIT 6', [u.id]) : { rows: [] },
+      u.access_end ? q('SELECT starts_at, ends_at FROM access_grants WHERE user_id=$1 AND ends_at=$2 ORDER BY id DESC LIMIT 1', [u.id, u.access_end]) : { rows: [] },
+      rc.getConfig(q), feeds.getRoad(q)
+    ]);
+    let adminCounts = null;
+    if (admin) {
+      const a = await q(`SELECT count(*) FILTER (WHERE status='pending')::int AS pending,
+        count(*) FILTER (WHERE status='active' AND access_type='trial' AND access_end > now())::int AS trial,
+        count(*) FILTER (WHERE status='active' AND access_type='subscription' AND access_end > now())::int AS subs FROM users WHERE role='user'`);
+      adminCounts = a.rows[0];
+    }
+    const daysLeftN = st.ok && u.access_end && !admin ? Math.max(1, daysLeft(u.access_end)) : 0;
+    let period = null;
+    if (st.ok && !admin && u.access_end) {
+      const g = grant.rows[0], end = new Date(u.access_end).getTime(), start = g ? new Date(g.starts_at).getTime() : end - TRIAL_DAYS * DAY;
+      const total = Math.max(1, Math.round((end - start) / DAY)), remain = Math.max(0, Math.min(1, (end - Date.now()) / Math.max(1, end - start)));
+      period = { pct: Math.round(remain * 100), note: daysLeftN + ' of ' + total + ' days remaining' };
+    }
+    const html = dash.render({
+      user: u, st, daysLeft: daysLeftN, period, count15: c15.rows[0].n, todayLeft: Math.max(0, MAX_QUERIES_PER_DAY - c24.rows[0].n), cap: MAX_QUERIES_PER_DAY,
+      recent: recent.rows, historyDays: HISTORY_DAYS, notes: rc.describe(cfg), roadLive: Object.keys(road.road).length, adminCounts,
+      h: { fmt, fmtDay, usd }, contact: CONTACT_EMAIL, trialDays: TRIAL_DAYS, SIZES: engine.SIZES, DATA
+    });
+    res.send(page(req, 'Dashboard', html, { wide: true, css: dash.CSS }));
+  } catch (e) { next(e); }
 });
 
 // ---------- password reset and change ----------
